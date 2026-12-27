@@ -84,14 +84,21 @@ def test_every_analyze_message_is_explicitly_classified():
     # branch (a print_speed <= 0 / line_width <= 0 request used to reach the
     # G-code with none of this counted or reported at all).
     a.nonpositive_feedrate_moves = 12
+    a.inch_mode = True
+    a.nonfinite_values = 1
+    a.below_bed_moves, a.lowest_z = 2, -1.0
+    a.max_nozzle_temp_cmd = p.max_nozzle_temp + 50
+    a.max_bed_temp_cmd = p.max_bed_temp + 50
+    a.arc_moves = 3
+    a.wide_moves, a.max_cross_section = 4, 1.0
 
     _evaluate(a, p)
 
     check(p.has_probe,
           "fixture sanity: the default profile has a probe, so the probe "
           "branch is reachable", str(p.has_probe))
-    check(len(a.issues) == 7,
-          "all seven _evaluate() branches fired (if this count changed, a "
+    check(len(a.issues) == 14,
+          "all fourteen _evaluate() branches fired (if this count changed, a "
           "branch was added/removed and the rule table needs revisiting)",
           f"got {len(a.issues)}: {a.issues}")
 

@@ -29,7 +29,9 @@ non-planar-only print anywhere in this module -- every failure raises.
 """
 from __future__ import annotations
 
+import itertools
 import math
+import struct
 from dataclasses import dataclass
 from typing import Callable
 
@@ -54,7 +56,14 @@ from .profile_stack import (
 )
 from .stl_export import contours_to_mesh, write_binary_stl
 from .generators.loop_fabric import build_loop_fabric
-from .generators.profile_spiral import build_profile_spiral
+from .generators.profile_spiral import _MAX_AMP_STEP, build_profile_spiral
+from .paths import (
+    _R_PATTERNS,
+    ZoneOverride,
+    _fade_envelope,
+    cage_scale,
+    zone_twist_integral,
+)
 
 _PLACEMENT_TOLERANCE_MM = 2.0
 
@@ -67,6 +76,47 @@ _PLACEMENT_TOLERANCE_MM = 2.0
 # a millimetre figure: this is a rounding tolerance, not a machine limit, and
 # it must scale with whatever layer height the caller asked for.
 _SEAM_Z_TOLERANCE_LAYERS = 0.5
+
+
+def _stl_xy_center(stl_bytes: bytes) -> tuple[float, float]:
+    """XY bounding-box centre of the binary STL handed to Orca."""
+    count = struct.unpack_from("<I", stl_bytes, 80)[0]
+    xs: list[float] = []
+    ys: list[float] = []
+    for i in range(count):
+        v = struct.unpack_from("<9f", stl_bytes, 84 + 50 * i + 12)
+        xs += (v[0], v[3], v[6])
+        ys += (v[1], v[4], v[7])
+    return (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+
+
+def _mesh_base_layers(mesh_height: float, layer_height: float) -> tuple[int, float]:
+    """(layer count, layer height) that put a mesh base's printed top exactly
+    on the mesh's own top.
+
+    A mesh is rarely a whole number of layers tall, and Orca's top then lands
+    up to half a layer above or below it -- a wall started at the mesh height
+    would plough into the base or float. The base's layers are thinned (never
+    thickened) to divide the height exactly.
+    """
+    # 1e-4 layers: float32 STL noise must not add a layer to an exact multiple.
+    count = max(1, math.ceil(mesh_height / layer_height - 1e-4))
+    return count, mesh_height / count
+
+
+def _check_seam_height(orca_top_z: float, seam_z: float,
+                       layer_height: float) -> None:
+    """Raise if Orca added or dropped a layer relative to the planned seam."""
+    tolerance = _SEAM_Z_TOLERANCE_LAYERS * layer_height
+    # 1e-6: a top exactly half a layer off is legitimate rounding, and must
+    # not be rejected for float noise alone.
+    if abs(orca_top_z - seam_z) > tolerance + 1e-6:
+        raise ValueError(
+            "OrcaSlicer's base tops out at z=%.4f mm but the seam was planned "
+            "for z=%.4f mm (tolerance %.4f mm, half a layer): Orca added or "
+            "dropped a layer, so the wall's first ring no longer matches the "
+            "surface under it. Refusing to continue." % (
+                orca_top_z, seam_z, tolerance))
 
 
 def _nearest_ring_index(ring, target: tuple[float, float]) -> int:
@@ -330,7 +380,9 @@ def _layer_runs(moves: list, *, layer_height: float, initial_feed: float) -> lis
     for move in moves:
         if move.feed_mm_s is not None:
             feed = move.feed_mm_s
-        extruding = move.e_delta is not None and move.e_delta > 0
+        z = prev[2] if move.z is None else move.z
+        extruding = (move.z is not None and move.e_delta is not None
+                     and move.e_delta > 0)
         if extruding:
             if cur_index is None:
                 cur_index, cur_z = 0, move.z
@@ -340,8 +392,8 @@ def _layer_runs(moves: list, *, layer_height: float, initial_feed: float) -> lis
                 cur_index, cur_z = cur_index + 1, move.z
         cur_moves.append(move)
         if extruding and feed > 0.0:
-            cur_time += math.dist((move.x, move.y, move.z), prev) / feed
-        prev = (move.x, move.y, move.z)
+            cur_time += math.dist((move.x, move.y, z), prev) / feed
+        prev = (move.x, move.y, z)
 
     if cur_moves:
         runs.append(_LayerRun(cur_index, cur_moves, cur_time))
@@ -380,6 +432,243 @@ def _merge_replay_reports(reports: list[dict]) -> dict:
     return merged
 
 
+# ---------------------------------------------------------------------------
+# Parametric hybrid: the design is a WHOLE-object design, the wall generator
+# only ever sees the part above the seam.
+#
+# build_profile_spiral runs its own height fraction u = 0..1 over the wall it
+# is given. The same design without a base has t = 0..1 over the whole object,
+# and at the same printed Z the two are related by t = s + k*u (s: fraction at
+# the seam, k: fraction the wall spans). Everything that varies with height is
+# re-expressed in u here, and whatever shapes the outline (twist, cage,
+# ovality, spine) is applied to the base as well, or the wall would start
+# beside it rather than on it.
+# ---------------------------------------------------------------------------
+
+_pattern_ids = itertools.count()
+
+
+def _twist_turns(t: float, xy_twist: float,
+                 zones: "list[ZoneOverride] | None") -> float:
+    """Accumulated xy-twist, in turns, at whole-object height fraction *t*."""
+    turns = xy_twist * t
+    for z in zones or ():
+        if z.xy_twist_turns is not None:
+            turns += (z.xy_twist_turns - xy_twist) * zone_twist_integral(z, t)
+    return turns
+
+
+def _deform_base(contours: list, height: float, layer_height: float, *,
+                 xy_twist: float = 0.0, zones: "list | None" = None,
+                 cage: list | None = None, ovality: float = 0.0,
+                 spine_offset=None) -> list:
+    """Give the planar base the outline the whole-object design has at each of
+    its rings. Returns *contours* untouched when nothing shapes the outline.
+    """
+    twisted = xy_twist != 0.0 or any(
+        z.xy_twist_turns is not None for z in zones or ())
+    if not (twisted or cage is not None or ovality != 0.0
+            or spine_offset is not None):
+        return contours
+    out = []
+    for i, ring in enumerate(contours):
+        t = min(1.0, i * layer_height / height)
+        angle = 2.0 * math.pi * _twist_turns(t, xy_twist, zones)
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        sdx, sdy = spine_offset(t) if spine_offset is not None else (0.0, 0.0)
+        new_ring = []
+        for j, (x, y) in enumerate(ring):
+            if angle != 0.0:
+                x, y = x * cos_a - y * sin_a, x * sin_a + y * cos_a
+            if cage is not None:
+                scale = cage_scale(
+                    cage, 2.0 * math.pi * j / len(ring) + angle, t)
+                x, y = x * scale, y * scale
+            new_ring.append((x * (1.0 + ovality) + sdx,
+                             y * (1.0 - ovality) + sdy))
+        out.append(new_ring)
+    return out
+
+
+def _shifted_pattern(name: str, da: float, db: float, registered: list) -> str:
+    """Name of a temporary radial pattern equal to *name* at (a+da, b+db).
+
+    build_profile_spiral has no parameter for a vertical phase, or for a
+    per-zone angular one. The caller removes every key in *registered*.
+    """
+    fn = _R_PATTERNS.get(name)
+    if fn is None or (da == 0.0 and db == 0.0):
+        return name
+    key = "%s@hybrid%d" % (name, next(_pattern_ids))
+    _R_PATTERNS[key] = lambda a, b: fn(a + da, b + db)
+    registered.append(key)
+    return key
+
+
+def _build_wall(writer: GcodeWriter, contours: list, *, height: float,
+                seam_z: float, base_layer_count: int, theta0: float,
+                amp_envelope, kwargs: dict, **fixed) -> tuple[dict, list]:
+    """build_profile_spiral over the wall, re-expressing the whole-object
+    design *kwargs* in the wall's own height fraction. Returns
+    ``(wall_report, zone_notes)``.
+    """
+    kw = dict(kwargs)
+    lh = writer.layer_height
+    n_turns = max(len(contours) - 1, 1)
+    # No-base designs start their spiral one layer up, so height fraction 0 is
+    # Z = one layer: the same printed Z is the same fraction in both.
+    s = (seam_z - lh) / height
+    k = n_turns * lh / height
+
+    def t_of(u):
+        return min(1.0, s + k * u)
+
+    xy_twist = kw.pop("xy_twist_turns", 0.0)
+    zones = kw.pop("zones", None) or []
+    cage = kw.pop("cage", None)
+    notes: list[str] = []
+
+    # -- radial texture: phases --------------------------------------------
+    r_pattern = kw.get("r_pattern")
+    r_waves = kw.get("r_waves", 12)
+    r_bands = kw.get("r_bands", 6.0)
+    r_phase = kw.get("r_phase", 0.0)
+    # The texture stays put on the bed while the outline twists under it.
+    bed_turns = r_waves * xy_twist
+    r_twist = kw.get("r_twist_turns", 0.0) + bed_turns
+    # Odd/even turns are counted from the bed in the whole-object design.
+    alternate_flip = (0.5 if kw.get("r_alternate")
+                      and (base_layer_count - 1) % 2 == 1 else 0.0)
+    band_shift = 2.0 * math.pi * r_bands * s
+
+    registered: list = []
+    try:
+        wall_zones = []
+        for z in zones:
+            textured = (z.r_pattern is not None or z.r_amp is not None
+                        or z.r_twist_turns is not None)
+            # Zone t -> Z is one layer + t*height, as everywhere else.
+            inside_base = lh + z.t_hi * height <= seam_z + 1e-9
+            if inside_base and textured:
+                notes.append(
+                    "Z %.1f-%.1f mm is inside the planar base (top Z %.1f mm), "
+                    "which carries no zone texture - that zone's texture is "
+                    "NOT printed%s." % (
+                        lh + z.t_lo * height, lh + z.t_hi * height, seam_z,
+                        " (its twist still applies)"
+                        if z.xy_twist_turns is not None else ""))
+            if inside_base and z.xy_twist_turns is None:
+                continue
+            # A zone crossing the seam keeps a negative t_lo: the wall then
+            # starts part-way through it, as the design does at that Z.
+            name = z.r_pattern
+            twist = z.r_twist_turns
+            if textured:
+                da = 0.0
+                if twist is not None:
+                    twist += bed_turns
+                    da = 2.0 * math.pi * (twist - r_twist) * s
+                    twist *= k
+                used = name if name is not None else r_pattern
+                if used and not (name is None and da == 0.0):
+                    name = _shifted_pattern(used, da, band_shift, registered)
+            wall_zones.append(ZoneOverride(
+                t_lo=(z.t_lo - s) / k, t_hi=(z.t_hi - s) / k,
+                blend=z.blend / k, r_pattern=name, r_amp=z.r_amp,
+                r_twist_turns=twist,
+                xy_twist_turns=(None if z.xy_twist_turns is None
+                                else z.xy_twist_turns * k)))
+        if xy_twist != 0.0:
+            # A zone lying wholly below u=0 adds a constant: the twist already
+            # accumulated at the seam. Built this way, not by rotating the
+            # contours, so it turns the same way the generator's own twist does.
+            wall_zones.append(ZoneOverride(
+                t_lo=-1.0, t_hi=0.0, blend=0.0,
+                xy_twist_turns=xy_twist * k + xy_twist * s))
+
+        if r_pattern:
+            kw["r_pattern"] = _shifted_pattern(
+                r_pattern, 0.0, band_shift, registered)
+        kw["xy_twist_turns"] = xy_twist * k
+        kw["r_bands"] = r_bands * k
+        kw["r_twist_turns"] = r_twist * k
+        kw["r_phase"] = (r_phase + r_twist * s + alternate_flip
+                         + r_waves * theta0 / (2.0 * math.pi))
+
+        design_env = kw.pop("r_envelope", None)
+        fade_in = kw.get("r_fade_in", 0.10)
+        fade_out = kw.get("r_fade_out", 0.0)
+
+        def r_envelope(u):
+            e = (design_env(t_of(u)) if design_env is not None
+                 else _fade_envelope(t_of(u), fade_in, fade_out))
+            # The one deliberate difference from the no-base design: the base
+            # is smooth, so the texture still grows out of it.
+            return e * _fade_envelope(u, fade_in, 0.0)
+
+        kw["r_envelope"] = r_envelope
+
+        spine = kw.get("spine_offset")
+        if spine is not None:
+            kw["spine_offset"] = lambda u: spine(t_of(u))
+        width = kw.get("width_callback")
+        if width is not None:
+            kw["width_callback"] = lambda u: width(t_of(u))
+
+        # -- cage and z-wave, baked into the contours ------------------------
+        # Both are anchored to the bed angle of the whole-object design, which
+        # the generator's ring index (rolled by theta0, turned by the twist)
+        # is not.
+        n = len(contours[0])
+        angles = [2.0 * math.pi * _twist_turns(t_of(i / n_turns), xy_twist,
+                                               zones)
+                  for i in range(len(contours))]
+        if cage is not None:
+            contours = [
+                [(x * c, y * c) for (x, y), c in zip(ring, (
+                    cage_scale(cage, theta0 + 2.0 * math.pi * j / n + angles[i],
+                               t_of(i / n_turns)) for j in range(n)))]
+                for i, ring in enumerate(contours)]
+        z_amp = kw.get("z_amp", 0.0)
+        targets = None
+        if amp_envelope is not None and z_amp != 0.0:
+            targets = [z_amp * amp_envelope(t_of(i / n_turns))
+                       for i in range(len(contours))]
+        if amp_envelope is not None and not (targets and any(targets)):
+            # Flat: without an envelope the generator would apply its own ramp
+            # and print the z_amp passed alongside (serve.py passes 1.0).
+            kw["z_amp_envelope"] = lambda u: 0.0
+        elif targets:
+            waves = kw.pop("z_waves", 4)
+            z_twist = kw.pop("z_twist_turns", 0.0)
+            kw["z_amp"] = 0.0
+            # The base top is flat, so the amplitude starts from zero at the
+            # seam and grows at the generator's own per-turn limit. Full
+            # amplitude on the first turn drove the nozzle into the base.
+            amp = 0.0
+            baked = []
+            for i, ring in enumerate(contours):
+                step = _MAX_AMP_STEP * lh
+                if i:
+                    amp = min(max(targets[i], amp - step), amp + step)
+                phase = 2.0 * math.pi * z_twist * t_of(i / n_turns)
+                baked.append([
+                    (x, y, i * lh + (amp * math.sin(
+                        waves * (theta0 + 2.0 * math.pi * j / n + angles[i])
+                        + phase) if waves > 0 else 0.0))
+                    for j, (x, y) in enumerate(ring)])
+            contours = baked
+
+        report = build_profile_spiral(
+            writer, contours, [i * lh for i in range(len(contours))],
+            resume=True, base_z=seam_z, base_layers=0,
+            zones=wall_zones or None, **kw, **fixed)
+    finally:
+        for key in registered:
+            _R_PATTERNS.pop(key, None)
+    return report, notes
+
+
 def _slice_replay_and_seam(
     writer: GcodeWriter,
     *,
@@ -393,12 +682,10 @@ def _slice_replay_and_seam(
     bottom_shell_layers: int = 3,
     process_overrides: dict | None = None,
     filament_name: str | None,
-    cx: float,
-    cy: float,
     seam_z: float,
     planar_fan_speed: float | None = None,
     base_fan_curve: "BaseFanCurve | None" = None,
-) -> tuple[dict, list]:
+) -> tuple[dict, float, float]:
     """The one trust boundary between OrcaSlicer and this app's own output.
 
     Builds the machine/process/filament JSON from ``writer.profile``, slices
@@ -409,7 +696,9 @@ def _slice_replay_and_seam(
     Orca actually placed the base, retracts if the replay did not already end
     retracted, and writes the viewer's seam marker comment at *seam_z*.
 
-    Returns ``(replay_report, moves)``. Both hybrid entry points -- the
+    Returns ``(replay_report, wall_z, orca_top_z)``: *wall_z* is where the
+    wall must start -- *seam_z*, or Orca's own top if that is higher, so the
+    wall never starts inside the base. All hybrid entry points -- the
     parametric :func:`build_hybrid_print` and the mesh-based
     :func:`build_mesh_hybrid_print` -- go through here, so neither can grow a
     weaker version of these checks than the other.
@@ -479,6 +768,18 @@ def _slice_replay_and_seam(
     # 3. Parse. Raises OrcaGcodeParseError on anything not trusted.
     moves = parse_orca_gcode(gcode_text)
 
+    # Did Orca agree with the planned seam? Checked before anything is emitted.
+    extrude_moves = [m for m in moves
+                     if m.z is not None and m.e_delta is not None and m.e_delta > 0]
+    if not extrude_moves:
+        raise ValueError(
+            "OrcaSlicer produced no extruding moves, so there is no planar base "
+            "to continue from; refusing to print a wall floating at z=%.3f mm."
+            % (seam_z,))
+    orca_top_z = max(m.z for m in extrude_moves)
+    _check_seam_height(orca_top_z, seam_z, layer_height)
+    wall_z = max(seam_z, orca_top_z)
+
     # 4. The ONE header call for the whole hybrid print -- the wall above
     #    resumes rather than emitting its own.
     writer.header()
@@ -531,26 +832,23 @@ def _slice_replay_and_seam(
     #    base Orca placed off-target, rather than silently printing it in
     #    the wrong spot under a correctly-centered wall.
     #
-    #    Only EXTRUDING moves count: Orca's very first body line is
-    #    typically a position-less retract (e.g. "G1 E-.6") emitted before
-    #    any real travel has happened, which the parser necessarily reports
-    #    at its (x=0, y=0) starting default (see orca_gcode_parser.py) --
-    #    including that point here would drag the computed bounding box
-    #    toward the origin regardless of where the actual geometry is.
-    extrude_moves = [m for m in moves if m.e_delta is not None and m.e_delta > 0]
-    if extrude_moves:
-        xs = [m.x for m in extrude_moves]
-        ys = [m.y for m in extrude_moves]
-        placed_cx = (min(xs) + max(xs)) / 2.0
-        placed_cy = (min(ys) + max(ys)) / 2.0
-        if (abs(placed_cx - cx) > _PLACEMENT_TOLERANCE_MM
-                or abs(placed_cy - cy) > _PLACEMENT_TOLERANCE_MM):
-            raise ValueError(
-                "OrcaSlicer placed the base off-target "
-                f"(bounding-box center {placed_cx:.1f},{placed_cy:.1f} vs "
-                f"intended {cx:.1f},{cy:.1f}); refusing to continue a "
-                "hybrid print with a misaligned base."
-            )
+    #    Compared against the bbox centre of what Orca was actually given,
+    #    not the wall's axis: a star or other lopsided outline has a bbox
+    #    centre well away from its axis. Only EXTRUDING moves count -- Orca's
+    #    leading position-less retract reports at the parser's (0, 0) default.
+    cx, cy = _stl_xy_center(stl_bytes)
+    xs = [m.x for m in extrude_moves]
+    ys = [m.y for m in extrude_moves]
+    placed_cx = (min(xs) + max(xs)) / 2.0
+    placed_cy = (min(ys) + max(ys)) / 2.0
+    if (abs(placed_cx - cx) > _PLACEMENT_TOLERANCE_MM
+            or abs(placed_cy - cy) > _PLACEMENT_TOLERANCE_MM):
+        raise ValueError(
+            "OrcaSlicer placed the base off-target "
+            f"(bounding-box center {placed_cx:.1f},{placed_cy:.1f} vs "
+            f"intended {cx:.1f},{cy:.1f}); refusing to continue a "
+            "hybrid print with a misaligned base."
+        )
 
     # 7. Defensive retract, mirroring every existing generator's own
     #    pre-footer retract -- only if the replay didn't already end
@@ -564,9 +862,9 @@ def _slice_replay_and_seam(
     # plane at this Z, so the hybrid seam is visible without plumbing new
     # per-move metadata through the API. writer.comment() already exists;
     # no new GcodeWriter capability needed.
-    writer.comment(f"hybrid: non-planar wall begins here (z={seam_z:.4f})")
+    writer.comment(f"hybrid: non-planar wall begins here (z={wall_z:.4f})")
 
-    return replay_report, moves
+    return replay_report, wall_z, orca_top_z
 
 
 def build_hybrid_print(
@@ -635,18 +933,23 @@ def build_hybrid_print(
     def _base_radius_env(t_local):
         return radius_envelope(t_local * seam_t)
 
-    def _wall_radius_env(t_local):
-        return radius_envelope(seam_t + t_local * (1.0 - seam_t))
-
-    def _wall_amp_env(t_local):
-        return amp_envelope(seam_t + t_local * (1.0 - seam_t))
-
     # 2. Base contour stack: silhouette only, same shape_fn as the wall.
+    # One ring more than the layer count: n rings at i*layer_height would give
+    # an STL only (n-1) layers tall, under a seam planned at n layers.
     base_contours = stack_from_shape(
-        shape_fn, radius, achieved_base_height, layer_height, points_per_turn,
+        shape_fn, radius, (n_base_layers + 1) * layer_height, layer_height,
+        points_per_turn,
         radius_envelope=(_base_radius_env if radius_envelope is not None else None),
     )
     base_heights = [i * layer_height for i in range(len(base_contours))]
+    base_contours = _deform_base(
+        base_contours, height, layer_height,
+        xy_twist=profile_spiral_kwargs.get("xy_twist_turns", 0.0),
+        zones=profile_spiral_kwargs.get("zones"),
+        cage=profile_spiral_kwargs.get("cage"),
+        ovality=profile_spiral_kwargs.get("ovality", 0.0),
+        spine_offset=profile_spiral_kwargs.get("spine_offset"),
+    )
 
     # 3. Absolute bed coordinates -- bed center, NOT origin-centered like
     #    contours_to_mesh's usual /api/export_stl convention. Intentional:
@@ -661,11 +964,11 @@ def build_hybrid_print(
     # 5. Slice -> parse -> header -> replay -> placement check -> retract ->
     #    seam marker. Shared verbatim with build_mesh_hybrid_print() so both
     #    paths cross Orca's trust boundary through the same code.
-    replay_report, _moves = _slice_replay_and_seam(
+    replay_report, wall_z, _top_z = _slice_replay_and_seam(
         writer, stl_bytes=stl_bytes, layer_height=layer_height,
         wall_count=wall_count, infill_density=infill_density,
         infill_pattern=infill_pattern, orca_path=orca_path,
-        filament_name=filament_name, cx=cx, cy=cy,
+        filament_name=filament_name,
         seam_z=achieved_base_height, planar_fan_speed=planar_fan_speed,
         base_fan_curve=base_fan_curve,
     )
@@ -721,6 +1024,10 @@ def build_hybrid_print(
         if fan_already_on:
             writer.set_fan(fan_overhang_min if fan_overhang_active else writer.fan_speed)
 
+    # The wall starts where the base actually ended: the planned height, or
+    # Orca's own top when that is (within tolerance) higher.
+    achieved_base_height = wall_z
+
     # 6. Upper (non-planar) contour stack + wall, resuming from wherever
     #     the replay left the toolhead.
     #
@@ -736,34 +1043,43 @@ def build_hybrid_print(
     #     so this only relabels which physical point is index 0, it does not
     #     change the ring's shape or any per-index effect (cage/texture/twist).
     upper_height = height - achieved_base_height
+    s_wall = (achieved_base_height - layer_height) / height
+    n_upper = max(1, int(round(upper_height / layer_height)))
+    k_wall = max(n_upper - 1, 1) * layer_height / height
+
+    def _wall_radius_env(u):
+        return radius_envelope(min(1.0, s_wall + k_wall * u))
+
     wall_radius_envelope = _wall_radius_env if radius_envelope is not None else None
     wx, wy, _wz = writer.position
     probe_ring = stack_from_shape(
         shape_fn, radius, layer_height, layer_height, points_per_turn,
         radius_envelope=wall_radius_envelope,
     )[0]
+    probe_ring = _deform_base(
+        [probe_ring], height, layer_height,
+        ovality=profile_spiral_kwargs.get("ovality", 0.0))[0]
     seam_k = _nearest_ring_index(probe_ring, (wx - cx, wy - cy))
     theta0 = 2.0 * math.pi * seam_k / points_per_turn
     upper_contours = stack_from_shape(
         shape_fn, radius, upper_height, layer_height, points_per_turn,
         radius_envelope=wall_radius_envelope, theta0=theta0,
     )
-    upper_heights = [i * layer_height for i in range(len(upper_contours))]
-    wall_report = build_profile_spiral(
-        writer, upper_contours, upper_heights,
+    wall_report, zone_notes = _build_wall(
+        writer, upper_contours, height=height, seam_z=achieved_base_height,
+        base_layer_count=n_base_layers, theta0=theta0,
+        amp_envelope=amp_envelope, kwargs=profile_spiral_kwargs,
         points_per_turn=points_per_turn,
-        resume=True, base_z=achieved_base_height, base_layers=0,
         center=(cx, cy),
-        z_amp_envelope=(_wall_amp_env if amp_envelope is not None else None),
         fan_off_layers=wall_fan_off_layers, fan_already_on=fan_already_on,
         radius_speed_ref=(radius if radius_speed_comp else None),
-        **profile_spiral_kwargs,
     )
 
     return {
         "hybrid": True,
         "achieved_base_height_mm": achieved_base_height,
         "orca_base_layers": n_base_layers,
+        "zone_notes": zone_notes,
         **replay_report,
         **wall_report,
     }
@@ -822,9 +1138,8 @@ def build_loop_hybrid_print(
     z-wave/radial-texture concept at all (same scope restriction the plain,
     non-hybrid Loop Fabric branch in serve.py already documents).
 
-    *cage*/*xy_twist_turns* reach the WALL only (build_loop_fabric), never
-    the base's own silhouette contour stack -- same convention
-    build_hybrid_print already uses for the parametric wall.
+    *cage*/*xy_twist_turns* are whole-object, like *radius_envelope*: they
+    shape the base outline too, and the wall continues them from the seam.
 
     *first_layer_squish*/*cuff_lh* are accepted and forwarded to
     build_loop_fabric for interface symmetry with its non-hybrid signature,
@@ -857,11 +1172,17 @@ def build_loop_hybrid_print(
 
     # 2. Base contour stack: silhouette only, same shape_fn as the wall --
     #    identical to build_hybrid_print's own step 2.
+    # One ring more than the layer count: n rings at i*layer_height would give
+    # an STL only (n-1) layers tall, under a seam planned at n layers.
     base_contours = stack_from_shape(
-        shape_fn, radius, achieved_base_height, layer_height, points_per_turn,
+        shape_fn, radius, (n_base_layers + 1) * layer_height, layer_height,
+        points_per_turn,
         radius_envelope=(_base_radius_env if radius_envelope is not None else None),
     )
     base_heights = [i * layer_height for i in range(len(base_contours))]
+    base_contours = _deform_base(
+        base_contours, height, layer_height,
+        xy_twist=xy_twist_turns, cage=cage)
 
     # 3. Absolute bed coordinates -- identical to build_hybrid_print's own
     #    step 3.
@@ -876,11 +1197,11 @@ def build_loop_hybrid_print(
     #    seam marker. Shared verbatim with build_hybrid_print()/
     #    build_mesh_hybrid_print() so every hybrid entry point crosses
     #    Orca's trust boundary through the same code.
-    replay_report, _moves = _slice_replay_and_seam(
+    replay_report, wall_z, _top_z = _slice_replay_and_seam(
         writer, stl_bytes=stl_bytes, layer_height=layer_height,
         wall_count=wall_count, infill_density=infill_density,
         infill_pattern=infill_pattern, orca_path=orca_path,
-        filament_name=filament_name, cx=cx, cy=cy,
+        filament_name=filament_name,
         seam_z=achieved_base_height, planar_fan_speed=planar_fan_speed,
         base_fan_curve=base_fan_curve,
     )
@@ -908,6 +1229,30 @@ def build_loop_hybrid_print(
         writer.set_fan(fan_speed if fan_speed is not None else writer.fan_speed)
         fan_already_on = True
 
+    achieved_base_height = wall_z
+    seam_t = achieved_base_height / height
+
+    # build_loop_fabric measures its own height fraction from the seam. Turn
+    # the outline by the twist already accumulated below it, and hand it the
+    # part of the twist and of the cage that belongs to the wall.
+    k_wall = 1.0 - seam_t
+    wall_shape = shape_fn
+    if xy_twist_turns != 0.0:
+        seam_angle = 2.0 * math.pi * xy_twist_turns * seam_t
+
+        def wall_shape(theta):
+            return shape_fn(theta - seam_angle)
+
+    wall_cage = None
+    if cage is not None:
+        columns = len(cage[0])
+        rows = 200  # dense enough that re-easing between rows is invisible
+        wall_cage = [
+            [cage_scale(cage, 2.0 * math.pi * c / columns,
+                        seam_t + k_wall * r / (rows - 1))
+             for c in range(columns)]
+            for r in range(rows)]
+
     # 6. Seam alignment: probe the wall's own t=0 ring exactly as
     #    build_hybrid_print's own step 6 does, and re-anchor Loop Fabric's
     #    stitch angles there via seam_theta. Unlike build_hybrid_print,
@@ -920,17 +1265,17 @@ def build_loop_hybrid_print(
     wall_radius_envelope = _wall_radius_env if radius_envelope is not None else None
     wx, wy, _wz = writer.position
     probe_ring = stack_from_shape(
-        shape_fn, radius, layer_height, layer_height, points_per_turn,
+        wall_shape, radius, layer_height, layer_height, points_per_turn,
         radius_envelope=wall_radius_envelope,
     )[0]
     seam_k = _nearest_ring_index(probe_ring, (wx - cx, wy - cy))
     seam_theta = 2.0 * math.pi * seam_k / points_per_turn
 
     wall_report = build_loop_fabric(
-        writer, shape=shape_fn, height=upper_height, spec=loop_spec,
+        writer, shape=wall_shape, height=upper_height, spec=loop_spec,
         radius_envelope=wall_radius_envelope,
-        xy_twist_turns=xy_twist_turns,
-        cage=cage,
+        xy_twist_turns=xy_twist_turns * k_wall,
+        cage=wall_cage,
         center=(cx, cy),
         first_layer_squish=first_layer_squish,
         cuff_lh=cuff_lh,
@@ -1017,13 +1362,10 @@ def build_mesh_hybrid_print(
     Order of operations (each step exists for a reason)
     ---------------------------------------------------
     1. Uniform *scale* on the vertices (same step as serve.py's mesh path).
-    2. ``achieved_base_height`` is computed UP FRONT and deterministically,
-       before Orca is ever invoked, exactly as the parametric path does:
-       ``n_base_layers = max(2, round(mesh_height / layer_height))``. It is
-       never derived from the parsed moves afterwards, because the seam ring
-       has to be sampled at the Z that will actually be printed at the seam --
-       sample it anywhere else and the wall's first ring does not match the
-       surface beneath it.
+    2. The seam is the mesh's own height, and the base's layers are sized to
+       divide it exactly (:func:`_mesh_base_layers`), so both the seam ring and
+       the layer grid are fixed before Orca is ever invoked. Orca's own top is
+       then checked against it, and the wall never starts below that top.
     3. Translate so :func:`mesh_xy_midpoint` (the exported one -- never a
        second, subtly different midpoint) lands on *center*, and ``minz`` -> 0
        so the mesh sits on the bed.
@@ -1143,9 +1485,7 @@ def build_mesh_hybrid_print(
             "so there is no solid base to print before the non-planar wall "
             "starts. Use a taller model or a smaller layer height."
             % (mesh_height, layer_height))
-    # Informational only (reported as orca_base_layers); Orca owns the real
-    # layer count, so nothing downstream may depend on this figure.
-    n_base_layers = max(1, int(round(mesh_height / layer_height)))
+    n_base_layers, base_layer_height = _mesh_base_layers(mesh_height, layer_height)
 
     # 3. Placement: the mesh's bounding-box midpoint (the EXPORTED one, so it
     #    cannot drift from the value top_contour_from_mesh measures its ring
@@ -1200,7 +1540,7 @@ def build_mesh_hybrid_print(
     #    inside the solid -- including when the mesh height is an exact multiple
     #    of the layer height and achieved_base_height lands right on maxz.
     mesh_ring = top_contour_from_mesh(
-        tris, points_per_turn, z=achieved_base_height - layer_height * 0.5)
+        tris, points_per_turn, z=achieved_base_height - base_layer_height * 0.5)
 
     # 5. The user's TRUE solid, straight to Orca. No contours_to_mesh round
     #    trip: that would flatten the model to a silhouette extrusion and
@@ -1210,39 +1550,16 @@ def build_mesh_hybrid_print(
 
     # 6. Slice -> parse -> header -> replay -> placement check -> retract ->
     #    seam marker. The same trust boundary the parametric path crosses.
-    replay_report, moves = _slice_replay_and_seam(
-        writer, stl_bytes=stl_bytes, layer_height=layer_height,
+    replay_report, achieved_base_height, orca_top_z = _slice_replay_and_seam(
+        writer, stl_bytes=stl_bytes, layer_height=base_layer_height,
         wall_count=wall_count, infill_density=infill_density,
         infill_pattern=infill_pattern, orca_path=orca_path,
         top_shell_layers=top_shell_layers, bottom_shell_layers=bottom_shell_layers,
         process_overrides=process_overrides,
-        filament_name=filament_name, cx=cx, cy=cy,
+        filament_name=filament_name,
         seam_z=achieved_base_height, planar_fan_speed=planar_fan_speed,
         base_fan_curve=base_fan_curve,
     )
-
-    # 7. Did Orca agree with the prediction? Same idiom as the placement
-    #    sanity check above, and extruding moves only for the same reason
-    #    (a position-less leading retract reports at the parser's own
-    #    starting default). If Orca added or dropped a layer, the wall's
-    #    first ring -- sampled from the mesh at achieved_base_height -- is
-    #    no longer the outline of the surface it lands on, so this raises
-    #    instead of printing a mismatched seam.
-    extruded_z = [m.z for m in moves if m.e_delta is not None and m.e_delta > 0]
-    if not extruded_z:
-        raise ValueError(
-            "OrcaSlicer produced no extruding moves for this mesh, so there "
-            "is no planar base to continue from; refusing to print a "
-            "non-planar wall floating at z=%.3f mm." % (achieved_base_height,))
-    orca_top_z = max(extruded_z)
-    tolerance = _SEAM_Z_TOLERANCE_LAYERS * layer_height
-    if abs(orca_top_z - achieved_base_height) > tolerance:
-        raise ValueError(
-            "OrcaSlicer's base tops out at z=%.4f mm but the seam was planned "
-            "for z=%.4f mm (tolerance %.4f mm, half a layer): Orca added or "
-            "dropped a layer, so the wall's first ring no longer matches the "
-            "surface under it. Refusing to continue." % (
-                orca_top_z, achieved_base_height, tolerance))
 
     # 7b. Fan: same absolute-layer-count fix as build_hybrid_print() above --
     #     see that function's own step 5b for the full rationale (including
@@ -1331,9 +1648,10 @@ def build_mesh_hybrid_print(
         "achieved_base_height_mm": achieved_base_height,
         "orca_base_layers": n_base_layers,
         "orca_base_top_z_mm": orca_top_z,
+        "base_layer_height_mm": base_layer_height,
         "mesh_height_mm": mesh_height,
         "wall_height_mm": height,
-        "total_height_mm": total_height,
+        "total_height_mm": achieved_base_height + height,
         "wall_top_z_mm": achieved_base_height + heights[-1],
         "blend_height_mm": blend_height,
         "seam_style": seam_style,
@@ -1508,7 +1826,7 @@ def build_mesh_loop_hybrid_print(
             "so there is no solid base to print before the Loop Fabric wall "
             "starts. Use a taller model or a smaller layer height."
             % (mesh_height, layer_height))
-    n_base_layers = max(1, int(round(mesh_height / layer_height)))
+    n_base_layers, base_layer_height = _mesh_base_layers(mesh_height, layer_height)
 
     # 3. Placement -- identical to build_mesh_hybrid_print's own step 3.
     mx, my = mesh_xy_midpoint(tris)
@@ -1545,7 +1863,7 @@ def build_mesh_loop_hybrid_print(
     # its own comment): always strictly inside the solid, even when
     # achieved_base_height lands exactly on maxz.
     mesh_ring = top_contour_from_mesh(
-        tris, points_per_turn, z=achieved_base_height - layer_height * 0.5)
+        tris, points_per_turn, z=achieved_base_height - base_layer_height * 0.5)
 
     # 5. The user's TRUE solid, straight to Orca.
     stl_bytes = write_binary_stl(tris)
@@ -1553,34 +1871,16 @@ def build_mesh_loop_hybrid_print(
     # 6. Slice -> parse -> header -> replay -> placement check -> retract ->
     #    seam marker. The same trust boundary every hybrid entry point
     #    crosses.
-    replay_report, moves = _slice_replay_and_seam(
-        writer, stl_bytes=stl_bytes, layer_height=layer_height,
+    replay_report, achieved_base_height, orca_top_z = _slice_replay_and_seam(
+        writer, stl_bytes=stl_bytes, layer_height=base_layer_height,
         wall_count=wall_count, infill_density=infill_density,
         infill_pattern=infill_pattern, orca_path=orca_path,
         top_shell_layers=top_shell_layers, bottom_shell_layers=bottom_shell_layers,
         process_overrides=process_overrides,
-        filament_name=filament_name, cx=cx, cy=cy,
+        filament_name=filament_name,
         seam_z=achieved_base_height, planar_fan_speed=planar_fan_speed,
         base_fan_curve=base_fan_curve,
     )
-
-    # 7. Did Orca agree with the prediction? Identical to
-    #    build_mesh_hybrid_print's own step 7.
-    extruded_z = [m.z for m in moves if m.e_delta is not None and m.e_delta > 0]
-    if not extruded_z:
-        raise ValueError(
-            "OrcaSlicer produced no extruding moves for this mesh, so there "
-            "is no planar base to continue from; refusing to print a "
-            "Loop Fabric wall floating at z=%.3f mm." % (achieved_base_height,))
-    orca_top_z = max(extruded_z)
-    tolerance = _SEAM_Z_TOLERANCE_LAYERS * layer_height
-    if abs(orca_top_z - achieved_base_height) > tolerance:
-        raise ValueError(
-            "OrcaSlicer's base tops out at z=%.4f mm but the seam was planned "
-            "for z=%.4f mm (tolerance %.4f mm, half a layer): Orca added or "
-            "dropped a layer, so the wall's first ring no longer matches the "
-            "surface under it. Refusing to continue." % (
-                orca_top_z, achieved_base_height, tolerance))
 
     # 7b. Fan: Loop Fabric has no fan_off_layers ramp of its own -- see
     #     build_loop_hybrid_print's own step 5b for the full rationale.
@@ -1623,6 +1923,7 @@ def build_mesh_loop_hybrid_print(
         "achieved_base_height_mm": achieved_base_height,
         "orca_base_layers": n_base_layers,
         "orca_base_top_z_mm": orca_top_z,
+        "base_layer_height_mm": base_layer_height,
         "mesh_height_mm": mesh_height,
         "wall_height_mm": height,
         "total_height_mm": achieved_base_height + height,

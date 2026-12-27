@@ -7,7 +7,7 @@ from typing import Callable
 from ..blobs import LoopSpec, compute_loop_sites
 from ..gcode import GcodeWriter
 from ..paths import (SpiralSpec, PathPoint, spiral_path, bounding_radius, circle,
-                    cage_scale)
+                    cage_scale, apply_z_floor)
 from ..point_edit import (MaskSpec, ProtectionSpec, FFDSpec, SmoothSpec,
                           RadialPushSpec, apply_point_edits)
 from .base_fill import (layered_base_and_brim, brim_outer_radius, blend_layer_z,
@@ -325,6 +325,7 @@ def build_continuous_spiral(
         pts, ppt,
         mask=point_mask, protection=point_protection, ffd=point_ffd,
         smooth=point_smooth, radial_push=point_radial_push,
+        z_limit=profile.z_amp_max,
     )
 
     # Is any first-layer / base / brim feature active? If not, fall back to the
@@ -338,16 +339,21 @@ def build_continuous_spiral(
     if base_z is None:
         base_z = squish * lh
 
+    # The wall starts AT the top disk's level and helixes up from it (the
+    # spiral's first turn rises 0 -> lh), exactly like vase-mode rising off a
+    # priming loop — so the base -> wall hand-off is continuous in Z.
+    wall_off = base_z + (base_layers - 1) * lh if base_layers > 0 else base_z
+
+    # AFTER every modulation (waves, envelopes, zones, point edits): no turn
+    # may sink into the one below, nor the first into the surface under it.
+    floored = apply_z_floor(pts, ppt, lh, bed_z=writer.min_print_z - wall_off)
+    writer.z_floor_events += floored
+
     # Effective first-layer bead spacing: a bead extruded for the full nominal
     # layer height but squished into squish*lh spreads to ~line_width/squish
     # wide. Layer-0 fill lines must be spaced at that EFFECTIVE width or the
     # excess plastic has nowhere to go and oozes up between lines.
     s0 = writer.line_width / max(squish, 1e-6) * max(first_layer_spacing_factor, 0.5)
-
-    # The wall starts AT the top disk's level and helixes up from it (the
-    # spiral's first turn rises 0 -> lh), exactly like vase-mode rising off a
-    # priming loop — so the base -> wall hand-off is continuous in Z.
-    wall_off = base_z + (base_layers - 1) * lh if base_layers > 0 else base_z
 
     # ---- skirt geometry (loops that shield/purge, clear of everything) -------
     # Innermost skirt ring sits 3mm beyond the brim's reach (brim_loops*s0 past
@@ -612,6 +618,7 @@ def build_continuous_spiral(
         "max_z_rate_mm_s": round(writer.max_z_rate, 2),
         "layer_height_clamp_events": writer.layer_height_clamp_events,
         "width_clamp_events": writer.width_clamp_events,
+        "z_floor_events": floored,
         "loop_count": len(loop_sites),
         "bounds": writer.bounds,
     }

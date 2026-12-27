@@ -45,13 +45,14 @@ import threading
 from collections import OrderedDict
 from dataclasses import asdict
 
+from .printer_import import _reject_nonfinite
 from .profile import PrinterProfile, PRINTER_PROFILES
 from .printer_validate import validate_profile_dict
 
 # Path-traversal guard: this is the ONLY shape of key ever allowed to reach a
 # filesystem path in this module. Never interpolate an unvalidated key into a
 # path -- every function below that touches disk re-checks this.
-_KEY_RE = re.compile(r'^custom_[a-z0-9_]{1,48}$')
+_KEY_RE = re.compile(r'^custom_[a-z0-9_]{1,48}\Z')
 
 
 def _is_valid_key(key: str) -> bool:
@@ -183,8 +184,8 @@ def list_custom() -> dict[str, dict]:
         path = os.path.join(d, fn)
         try:
             with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+                data = json.load(fh, parse_constant=_reject_nonfinite)
+        except (OSError, ValueError) as e:
             print(f"WARNING: custom printer file '{fn}' could not be read ({e}); skipped.",
                   file=sys.stderr)
             continue

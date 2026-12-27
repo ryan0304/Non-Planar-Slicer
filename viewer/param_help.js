@@ -29,7 +29,7 @@ window.PARAM_HELP = {
     param: "radius", def: "32 mm"
   },
   "d-height": {
-    desc: "Total print height in millimeters, from the first layer to the top of the wall.",
+    desc: "Height of the non-planar wall in millimeters. Base disks or the first layer sit under it, and the Z wave can add to the top. With a hybrid base this is the total including that base; with an imported STL as base it is only the wall above the STL.",
     param: "height", def: "60 mm"
   },
   "d-lh": {
@@ -119,7 +119,7 @@ window.PARAM_HELP = {
 
   // ---- Step 2: Z waves ----------------------------------------------------
   "d-waves": {
-    desc: "Number of full up-down wave cycles the non-planar Z modulation completes over the print's height. Shape and size of each wave come from the amplitude curve above.",
+    desc: "Number of full up-down wave cycles the non-planar Z modulation completes in each turn (once around the part). Shape and size of each wave come from the amplitude curve above.",
     param: "z_waves", def: "5"
   },
   "d-ztwist": {
@@ -129,7 +129,7 @@ window.PARAM_HELP = {
 
   // ---- Step 2: Texture pattern --------------------------------------------
   "d-pattern": {
-    desc: "Surface texture applied to the wall: raised dots, hanging loop strands, or a radial ridge/ring pattern. Leave as none for a plain wall.",
+    desc: "Surface texture applied to the wall: a radial ridge, ring or bump pattern, or knitted loop fabric. Leave as none for a plain wall.",
     param: "pattern", def: "none"
   },
   "d-pamp": {
@@ -187,7 +187,7 @@ window.PARAM_HELP = {
     param: "loop_out", def: "0.5 mm"
   },
   "d-loop-align": {
-    desc: "How stitch rows line up vertically: Stagger offsets alternating rows brick-style, Column stacks them directly above each other.",
+    desc: "How stitch rows line up vertically: Stagger offsets alternating rows brick-style, Column stacks them directly above each other. Jitter shifts loop sites at random and applies only to loops over a textured STL, not to loop fabric.",
     param: "loop_align", def: "stagger"
   },
   "d-loop-mode": {
@@ -251,7 +251,7 @@ window.PARAM_HELP = {
   },
   "d-hybrid-fan": {
     desc: "Independent part-cooling fan speed for the solid planar base of a hybrid print, separate from the non-planar wall's own Wall fan min/Wall fan max. Blank = the base gets no fan command of its own and the wall's Fan off/Wall fan min logic decides when the fan first turns on.",
-    param: "planar_fan_speed (sent as a 0-1 fraction)", def: "auto (same as the wall's own cold-start setting)"
+    param: "planar_fan_speed (sent as 0-100 percent)", def: "auto (same as the wall's own cold-start setting)"
   },
   "d-fan-off-layers": {
     desc: "Total layers (base + wall) to keep the part-cooling fan off, counted from the very start of the print. 0 = today's default (off through any base, or the wall's first turn if there is no base).",
@@ -275,7 +275,7 @@ window.PARAM_HELP = {
   },
   "d-base-fan-min-speed": {
     desc: "Fan speed for a SLOW base layer -- one that took at least the min layer time, and so has already had time to cool on its own. Planar base only.",
-    param: "base_fan_min_speed (sent as a 0-1 fraction)", def: "0%"
+    param: "base_fan_min_speed (sent as 0-100 percent)", def: "0%"
   },
   "d-base-fan-min-time": {
     desc: "Layer time at or above which a base layer counts as slow and gets Min fan speed. Must be strictly longer than the max-fan layer time; the server rejects the request otherwise.",
@@ -283,7 +283,7 @@ window.PARAM_HELP = {
   },
   "d-base-fan-max-speed": {
     desc: "Fan speed for a FAST base layer -- one that took at most the max layer time, and so has had no time to cool. Planar base only.",
-    param: "base_fan_max_speed (sent as a 0-1 fraction)", def: "100%"
+    param: "base_fan_max_speed (sent as 0-100 percent)", def: "100%"
   },
   "d-base-fan-max-time": {
     desc: "Layer time at or below which a base layer counts as fast and gets Max fan speed. Must be strictly shorter than the min-fan layer time.",
@@ -304,7 +304,7 @@ window.PARAM_HELP = {
     param: "nozzle", def: "auto (profile)"
   },
   "d-speed": {
-    desc: "Print speed for the main wall. Capped by your printer profile's maximum travel speed.",
+    desc: "Print speed for the main wall, 20 to 90 mm/s. Individual moves are slowed further where the printer's Z speed limit requires it.",
     param: "print_speed", def: "40 mm/s"
   },
   "d-radius-speed": {
@@ -361,7 +361,7 @@ window.PARAM_HELP = {
   },
   "d-wipe-before": {
     desc: "How much of the retraction happens in place before the wipe move starts; the rest retracts during the wipe move.",
-    param: "retract_before_wipe (sent as a 0-1 fraction)", def: "100%"
+    param: "retract_before_wipe (sent as 0-100 percent)", def: "100%"
   },
 
   // ---- Point Edit Modifiers modal -------------------------------------------

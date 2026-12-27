@@ -28,7 +28,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
+import tempfile
 from dataclasses import fields as dc_fields
 from pathlib import Path
 
@@ -216,7 +218,55 @@ def test_generate_py_never_passes_a_shared_profile_instance():
           "a PRINTER_PROFILES entry")
 
 
+# ---------------------------------------------------------------------------
+# CLI refusals, risk printing and the FullControl export.
+# ---------------------------------------------------------------------------
+def _cli(*argv):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = str(Path(tmp) / "o.gcode")
+        r = subprocess.run([sys.executable, str(ROOT / "generate.py"), *argv,
+                            "--out", out], capture_output=True, text=True, cwd=ROOT)
+        script = Path(out[:-6] + ".py")
+        return r, (script.read_text() if script.exists() else "")
+
+
+def test_cli_refuses_bad_numbers():
+    for argv, needle in ((["--z-amp", "3"], "z_amp_max"),
+                         (["--z-amp", "nan"], "z_amp_max"),
+                         (["--layer-height", "0"], "--layer-height"),
+                         (["--layer-height", "-0.2"], "--layer-height"),
+                         (["--flow", "0"], "--flow"),
+                         (["--nozzle-temp", "nan"], "not a finite number")):
+        r, _ = _cli("--height", "3", *argv)
+        check(r.returncode == 1 and needle in r.stderr and "Traceback" not in r.stderr,
+              "clean refusal: %s" % " ".join(argv), (r.stderr or r.stdout)[-200:])
+    r, _ = _cli("--height", "3", "--z-amp", "0.9")
+    check(r.returncode == 0 and "[OK]" in r.stdout, "an in-range run still says OK",
+          r.stdout + r.stderr)
+
+
+def test_cli_prints_analyzer_risks_before_ok():
+    r, _ = _cli("--surface", "dome")
+    check(r.returncode == 0 and "PROBE COLLISION RISK" in r.stdout
+          and "[OK]" not in r.stdout,
+          "surface dome prints its probe risk instead of [OK]", r.stdout[-600:])
+
+
+def test_fullcontrol_export_is_clamped():
+    r, script = _cli("--height", "3", "--format", "fullcontrol", "--printer",
+                     "creality_ender3", "--nozzle-temp", "400", "--fan", "40")
+    check("'nozzle_temp': 260" in script and "400" not in script.split("MOVES")[0]
+          and "'nozzle_temp': 400" not in script, "temperatures clamped to the printer",
+          r.stderr)
+    check("speed_percent=40" in script, "real fan value used")
+    check("M109 S260" in script and "PRINT_START" not in script and "M84" in script,
+          "the profile's own start and end code are used")
+
+
 def main() -> int:
+    test_cli_refuses_bad_numbers()
+    test_cli_prints_analyzer_risks_before_ok()
+    test_fullcontrol_export_is_clamped()
     test_unknown_key_exits_1()
     test_nan_rejected()
     test_infinity_rejected()

@@ -491,6 +491,141 @@
     });
   }
 
+  // ONE gate for design data this app did not just build itself: a loaded
+  // .trident/.json file and a resumed localStorage session both go through it,
+  // BEFORE anything is merged into `design` or persisted. It works on copies
+  // and never touches its argument. Returns {values, reset}: the fields that
+  // may be assigned, and the names of any that had to be replaced. Numeric
+  // RANGES are not checked here -- those belong to the selected printer, and
+  // are applied once its caps are in place (see repairNumericFields()).
+  var CURVE_MAX_POINTS = 256;            // serve.py rejects longer curves
+  var ZONE_TWIST_MAX = 6, PATTERN_TWIST_MAX = 3;   // ditto for twists
+  function isPlainObject(v){ return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function isNum(v){ return typeof v === 'number' && isFinite(v); }
+  function clampAbs(v, m){ return Math.max(-m, Math.min(m, v)); }
+  function isGrid(g, minRows, maxRows, minCols, maxCols){
+    if(!Array.isArray(g) || g.length < minRows || g.length > maxRows) return false;
+    var cols = Array.isArray(g[0]) ? g[0].length : 0;
+    if(cols < minCols || cols > maxCols) return false;
+    return g.every(function(r){ return Array.isArray(r) && r.length === cols; });
+  }
+  function sanitizeZone(z){
+    if(!isPlainObject(z) || !isNum(z.t_lo) || !isNum(z.t_hi)) return null;
+    var lo = Math.max(0, Math.min(1, z.t_lo)), hi = Math.max(0, Math.min(1, z.t_hi));
+    if(hi <= lo) return null;
+    var out = { enabled: !!z.enabled, t_lo: lo, t_hi: hi };
+    out.blend = (isNum(z.blend) && z.blend >= 0) ? z.blend : 0.02;
+    out.pattern = (z.pattern !== 'loops' &&
+      SELECT_BACKED_FIELDS.pattern.indexOf(z.pattern) !== -1) ? z.pattern : '';
+    out.pattern_amp = isNum(z.pattern_amp) ? z.pattern_amp : null;
+    out.pattern_twist = isNum(z.pattern_twist) ? clampAbs(z.pattern_twist, ZONE_TWIST_MAX) : null;
+    out.xy_twist = isNum(z.xy_twist) ? clampAbs(z.xy_twist, ZONE_TWIST_MAX) : null;
+    if(isNum(z.color_idx)) out.color_idx = z.color_idx | 0;
+    return out;
+  }
+  function zoneUnchanged(a, b){
+    for(var k in b){ if(a[k] !== undefined && a[k] !== b[k]) return false; }
+    return true;
+  }
+  var EXTRA_ENUMS = {
+    sil_mode: ['sym', 'asym'], bottom: ['solid', 'open'],
+    z_hop_type: ['auto', 'normal', 'slope', 'spiral']
+  };
+  function sanitizeDesign(src){
+    var values = {}, reset = [];
+    function copy(v){ return (v && typeof v === 'object') ? JSON.parse(JSON.stringify(v)) : v; }
+    Object.keys(src).forEach(function(k){
+      var known = Object.prototype.hasOwnProperty.call(DEFAULT_DESIGN, k);
+      if(!known && k !== 'bed_center') return;     // not a design field
+      var v = src[k], def = DEFAULT_DESIGN[k], out, ok = true;
+      if(k === 'bed_center'){
+        if(Array.isArray(v) && v.length === 2 && v.every(isNum)) values[k] = v.slice();
+        return;                                    // derived from the printer anyway
+      } else if(k === 'amp_profile' || k === 'radius_profile' || k === 'width_profile'){
+        ok = isValidCurveProfile(v) && v.length <= CURVE_MAX_POINTS;
+        out = v;
+      } else if(k === 'cage'){
+        // Same rules as serve.py's _parse_cage.
+        ok = v === null || isGrid(v, 2, 9, 3, 16);
+        if(ok && v !== null){
+          out = v.map(function(r){ return r.map(function(x){
+            var y = isNum(x) ? Math.max(0.5, Math.min(1.5, x)) : 1.0;
+            if(y !== x && reset.indexOf(k) === -1) reset.push(k);
+            return y;
+          }); });
+        } else out = v;
+      } else if(k === 'point_ffd_grid'){
+        ok = v === null || (isGrid(v, 2, 12, 3, 24) &&
+             v.every(function(r){ return r.every(isNum); }));
+        out = v;
+      } else if(k === 'zone_overrides'){
+        ok = Array.isArray(v);
+        if(ok){
+          out = [];
+          v.slice(0, 32).forEach(function(z){
+            var c = sanitizeZone(z);
+            if(c) out.push(c);
+            if(!c || !zoneUnchanged(z, c)){ if(reset.indexOf(k) === -1) reset.push(k); }
+          });
+          if(v.length > 32 && reset.indexOf(k) === -1) reset.push(k);
+        }
+      } else if(Object.prototype.hasOwnProperty.call(SELECT_BACKED_FIELDS, k)){
+        out = (k === 'nozzle' && isNum(v)) ? String(v) : v;
+        ok = SELECT_BACKED_FIELDS[k].indexOf(out) !== -1;
+      } else if(Object.prototype.hasOwnProperty.call(EXTRA_ENUMS, k)){
+        ok = EXTRA_ENUMS[k].indexOf(v) !== -1;
+        out = v;
+      } else if(typeof def === 'boolean'){
+        ok = typeof v === 'boolean' || v === 0 || v === 1;
+        out = !!v;
+      } else if(typeof def === 'number'){
+        ok = isNum(v);
+        out = v;
+        if(ok && k === 'pattern_twist'){
+          out = clampAbs(v, PATTERN_TWIST_MAX);
+          if(out !== v) reset.push(k);
+        }
+      } else if(def === null){
+        ok = v === null || v === '' || isNum(v);
+        out = v === '' ? null : v;
+      } else if(typeof def === 'string'){
+        ok = (typeof v === 'string' && v.length <= 256) ||
+             (k === 'mesh_base_avoid_crossing_detour' && isNum(v));
+        out = v;
+      } else {
+        ok = false;
+      }
+      if(ok) values[k] = copy(out);
+      else { values[k] = copy(def); reset.push(k); }
+    });
+    return { values: values, reset: reset };
+  }
+
+  // A visible, dismissable message about the design itself (values a file or
+  // a saved session could not be used as-is). textContent only.
+  function showDesignNotice(msg){
+    var el = document.getElementById('design-notice');
+    if(!el) return;
+    el.textContent = '';
+    el.style.display = msg ? '' : 'none';
+    if(!msg) return;
+    var span = document.createElement('span');
+    span.textContent = msg;
+    var close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'mb-notice-close';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.textContent = 'x';
+    close.addEventListener('click', function(){ el.style.display = 'none'; });
+    el.appendChild(span);
+    el.appendChild(close);
+  }
+  function resetNotice(where, names){
+    var shown = names.slice(0, 8).join(', ') + (names.length > 8 ? ', ...' : '');
+    return 'Some values in ' + where + ' could not be used and were changed: ' +
+      shown + '. Check them before generating.';
+  }
+
   // Load persisted state, if any (merge over defaults so new fields survive).
   //
   // `cachedDesign` records what was found so the session-restore prompt at the
@@ -531,8 +666,10 @@
   var cachedDesign = null;
   try {
     var saved = JSON.parse(localStorage.getItem('design-state') || 'null');
-    if(saved && typeof saved === 'object'){
-      for(var k in saved){ if(saved.hasOwnProperty(k)) design[k] = saved[k]; }
+    if(isPlainObject(saved)){
+      var cleaned = sanitizeDesign(saved);
+      for(var k in cleaned.values){ design[k] = cleaned.values[k]; }
+      if(cleaned.reset.length) showDesignNotice(resetNotice('the saved session', cleaned.reset));
       // Migrate legacy sil3d boolean (pre mode-bar UI) to the new sil_mode field.
       // Only fires for old saves that predate sil_mode -- once it's saved with
       // a sil_mode value, this branch never re-triggers.
@@ -549,10 +686,10 @@
       // matching repairSelectBackedFields(), and so it is not silently
       // forgotten if that self-repair is ever refactored away.
       repairNumericFields();
-      for(var ck in saved){
-        if(!saved.hasOwnProperty(ck) || RESTORE_IGNORED_KEYS[ck]) continue;
-        if(JSON.stringify(saved[ck]) !== JSON.stringify(DEFAULT_DESIGN[ck])){
-          cachedDesign = saved;
+      for(var ck in cleaned.values){
+        if(RESTORE_IGNORED_KEYS[ck]) continue;
+        if(JSON.stringify(cleaned.values[ck]) !== JSON.stringify(DEFAULT_DESIGN[ck])){
+          cachedDesign = cleaned.values;
           break;
         }
       }
@@ -620,12 +757,21 @@
   document.addEventListener('pointerup', flushZoneEdgePersist, true);
   document.addEventListener('pointercancel', flushZoneEdgePersist, true);
 
-  // Stale-gcode tracking: designRev bumps on every real design change;
-  // generatedRev records the revision the loaded G-code was generated from.
-  var designRev = 0, generatedRev = -1;
+  // Stale-gcode tracking: generatedKey records WHAT the loaded G-code was
+  // generated from, so undoing back to it clears the badge again.
+  var generatedKey = null;
+
+  function designKey(){
+    var m = (typeof meshState !== 'undefined' && meshState && meshState.mesh_id)
+      ? [meshState.filename, meshState.arrayBuffer && meshState.arrayBuffer.byteLength,
+         (document.getElementById('mesh-scale') || {}).value,
+         (document.getElementById('mesh-lh') || {}).value].join(':')
+      : '';
+    return JSON.stringify(design) + '|' + m;
+  }
 
   function updateStaleBadge(){
-    var stale = generatedRev >= 0 && designRev !== generatedRev;
+    var stale = generatedKey !== null && designKey() !== generatedKey;
     var badge = document.getElementById('stale-badge');
     if(badge) badge.style.display = stale ? 'block' : 'none';
     var btn = document.getElementById('gen-btn');
@@ -643,7 +789,6 @@
     if(key === null || key !== histRunKey) endHistRun();
     var snap = JSON.stringify(design);
     if(snap !== lastSnap){
-      designRev++;
       if(!histSuppress){
         // histRunKey is non-null only mid-run, and mid-run the entry already on
         // top of the stack IS the pre-edit state -- keep it, don't stack another.
@@ -819,7 +964,7 @@
 
   // The single finalization point for a logical edit. Reads and clears ONLY
   // histPre -- never undoStack/redoStack/histRunKey/histRunTimer/lastSnap/
-  // histSuppress/designRev -- which is the entire safety argument for why
+  // histSuppress -- which is the entire safety argument for why
   // this cannot affect undo/redo: it observes the same state those already
   // maintain, but never writes to any of it.
   function histFinish(postSnap){
@@ -1000,6 +1145,19 @@
   // ---- debounced live preview -----------------------------------------------
   // The draft preview stays OFF until the user actually touches a design
   // control — a fresh page load shows the empty bed + drop-gcode card.
+  // Part of the draft path is under the bed plate: the server refuses such a
+  // design, so say so instead of letting the picture look printable.
+  function refreshDraftBedNotice(){
+    var el = document.getElementById('draft-bed-notice');
+    if(!el) return;
+    var bad = window.__previewBelowBed > 0;
+    el.textContent = bad
+      ? 'This draft dips below the bed plate, and the server will refuse the design. ' +
+        'Lower the wave amplitude near the bottom or add base layers.'
+      : '';
+    el.style.display = bad ? '' : 'none';
+  }
+
   var previewArmed = false;
   var previewTimer = null;
   function schedulePreview(){
@@ -1018,6 +1176,9 @@
           // already calls refreshZoneRings() once the gesture is over.
           if(typeof refreshZoneRings === 'function' && !window.__zoneRingDragActive) refreshZoneRings();
         }
+        refreshDraftBedNotice();
+        // shape, cage and ovality all move the narrowest radius
+        updateSlope();
         // The fabric draft resolves build_loop_fabric's own clamps; report
         // anything it had to cut. No-op for every non-fabric design.
         refreshLoopFabricNote();
@@ -2109,6 +2270,10 @@
       });
       var wanted = preferKey || design.printer;
       var key = wanted && PRINTER_BEDS[wanted] ? wanted : (j.default || 'trident');
+      if(wanted && key !== wanted){
+        showDesignNotice('Printer "' + wanted + '" is not in this browser. Switched to "' +
+          ((PRINTER_META[key] && PRINTER_META[key].name) || key) + '": check the limits before generating.');
+      }
       design.printer = key;
       setPrinterComboValue(key);
       if(PRINTER_BEDS[key] && typeof window.setPreviewBedSize === 'function'){
@@ -3009,7 +3174,31 @@
   var CUSTOM_FILAMENTS_KEY = 'trident_custom_filaments';
 
   function loadCustomFilaments() {
-    try { return JSON.parse(localStorage.getItem(CUSTOM_FILAMENTS_KEY) || '[]'); } catch (e) { return []; }
+    try {
+      var list = JSON.parse(localStorage.getItem(CUSTOM_FILAMENTS_KEY) || '[]');
+      return Array.isArray(list)
+        ? list.filter(function (c) { return isPlainObject(c) && typeof c.key === 'string'; })
+        : [];
+    } catch (e) { return []; }
+  }
+
+  // True when the design names a filament this browser cannot resolve: a
+  // custom_* saved elsewhere (or since deleted), or any other name the server
+  // does not know. It must never be quietly printed as PLA.
+  function missingFilament(key) {
+    if (!key) return false;
+    if (Object.prototype.hasOwnProperty.call(FILAMENT_DEFAULTS, String(key).toLowerCase())) return false;
+    return !loadCustomFilaments().some(function (c) { return c.key === key; });
+  }
+  function missingFilamentMessage(key) {
+    return 'Filament "' + key + '" is not saved in this browser. Choose a filament before generating.';
+  }
+  function updateFilamentNotice() {
+    var el = document.getElementById('filament-notice');
+    if (!el) return;
+    var missing = missingFilament(design.filament);
+    el.textContent = missing ? missingFilamentMessage(design.filament) : '';
+    el.style.display = missing ? '' : 'none';
   }
   function saveCustomFilaments(arr) {
     try { localStorage.setItem(CUSTOM_FILAMENTS_KEY, JSON.stringify(arr)); } catch (e) { }
@@ -3055,10 +3244,20 @@
       o.value = c.key; o.textContent = c.label;
       famSel.appendChild(o);
     });
-    // Restore selection
-    var key = preferKey || design.filament || 'pla';
-    if (famSel.querySelector('option[value="' + key + '"]')) famSel.value = key;
-    else famSel.value = 'pla';
+    // Restore selection. A loop, never a selector string: a key holding a
+    // quote would be a syntax error that stops the whole page from starting.
+    var key = String(preferKey || design.filament || 'pla');
+    function has(k) {
+      return Array.prototype.some.call(famSel.options, function (o) { return o.value === k; });
+    }
+    if (has(key)) famSel.value = key;
+    else if (has(key.toLowerCase())) famSel.value = key.toLowerCase();
+    else {
+      var m = document.createElement('option');
+      m.value = key; m.textContent = 'Missing filament: ' + key;
+      famSel.appendChild(m);
+      famSel.value = key;
+    }
   }
 
   populateFilamentSelect();
@@ -3247,6 +3446,7 @@
   }
 
   function syncFilamentBarLabel() {
+    updateFilamentNotice();
     if (!filComboLabel || !filComboList) return;
       var o = famSel.options[famSel.selectedIndex];
     filComboLabel.textContent = o ? (o.textContent.replace(' â˜…', '') || 'PLA') : 'PLA';
@@ -4397,11 +4597,22 @@
   // radius the cap was not computed from. Mirrors serve.py's
   // _min_wall_radius() so the browser and the server explain a flagged
   // design with the same two numbers.
-  function minWallRadius(radius, sil){
-    var minSil = sil[0][1];
-    for(var i=1;i<sil.length;i++){ if(sil[i][1] < minSil) minSil = sil[i][1]; }
+  // Effective wall radius at height t: silhouette, then the narrowest point
+  // the shape, cage and ovality leave (serve.py's wall_radius_at).
+  function wallRadiusFn(radius, sil){
     var r = (typeof radius === 'number' && isFinite(radius)) ? radius : 0;
-    return r * minSil;
+    var silAt = design.radius_profile_smooth
+      ? window.makeSmoothInterp(sil, 0.2, 1.5)
+      : function(t){ return lerpProfile(sil, t); };
+    var flat = !design.cage ? window.wallMinFactor(design, 0) : null;
+    return function(t){
+      return r * silAt(t) * (flat !== null ? flat : window.wallMinFactor(design, t));
+    };
+  }
+  function minWallRadius(radius, sil){
+    var at = wallRadiusFn(radius, sil), low = Infinity;
+    for(var k=0;k<=50;k++){ low = Math.min(low, Math.max(at(k/50), 1e-6)); }
+    return low;
   }
   function slopeAmpCap(slopeLimit, radius, waves, sil){
     if(!waves) return null;
@@ -4415,9 +4626,10 @@
     var radius = design.radius;
     var amp = ampEditor.profile(), sil = silEditor.profile();
     var slopeLimit = activeSlopeLimit();
-    var peak = 0;
-    for(var t=0; t<=1.0001; t+=0.02){
-      var s = lerpProfile(amp, t) * waves / Math.max(radius * lerpProfile(sil, t), 1e-6);
+    var peak = 0, radiusAt = wallRadiusFn(radius, sil);
+    for(var k=0; k<=50; k++){
+      var t = k/50;
+      var s = lerpProfile(amp, t) * waves / Math.max(radiusAt(t), 1e-6);
       if(s > peak) peak = s;
     }
     var over = peak > slopeLimit + 1e-9;
@@ -4600,6 +4812,24 @@
     ['d-meshbase-brim-gap', 'mesh_base_brim_gap', 'num']
   ];
 
+  function syncFirstLayerRange(){
+    var el = document.getElementById('d-flh');
+    var lh = design.layer_height;
+    if(!el || !isNum(lh)) return;
+    el.min = Math.round(lh * 500) / 1000;
+    el.max = lh;
+  }
+  function clampOptionalNumbers(){
+    [['d-flh', 'first_layer_height'], ['d-lwoverride', 'line_width']].forEach(function(p){
+      var el = document.getElementById(p[0]), v = design[p[1]];
+      if(!el || v == null) return;
+      var lo = parseFloat(el.min), hi = parseFloat(el.max);
+      if(isFinite(lo)) v = Math.max(lo, v);
+      if(isFinite(hi)) v = Math.min(hi, v);
+      design[p[1]] = v;
+    });
+  }
+
   function bindOptionalNumber(id, field){
     var el = document.getElementById(id);
     if(!el) return;
@@ -4659,6 +4889,11 @@
   }
   syncMeshBaseBlendMax();
   bindNumber('d-lh', 'layer_height');
+  (function(){
+    var el = document.getElementById('d-hybrid-height');
+    // after bindNumber's own listener below has stored the value
+    if(el) el.addEventListener('input', function(){ setTimeout(refreshShapeRows, 0); });
+  })();
   bindNumber('d-xytwist', 'xy_twist');
   bindNumber('d-starpoints', 'star_points', true);
   bindNumber('d-stardepth', 'star_depth');
@@ -4874,16 +5109,22 @@
     var lh = document.getElementById('d-lh');
     if(lh) lh.addEventListener('input', syncPlanarLayerHeightRead);
   })();
+  // First layer height: the server turns it into a squish factor limited to
+  // 0.5..1.0 of the layer height, so those are this field's real limits.
+  syncFirstLayerRange();
+  clampOptionalNumbers();
+  bindOptionalNumber('d-flh', 'first_layer_height');
   (function(){
-    var el = document.getElementById('d-flh');
-    if(!el) return;
-    if(design.first_layer_height != null) el.value = design.first_layer_height;
-    el.addEventListener('input', function(){
-      var v = parseFloat(el.value);
-      design.first_layer_height = (el.value === '' || Number.isNaN(v)) ? null : v;
-      persistDesign('num:d-flh');
-    });
-    el.addEventListener('change', endHistRun);
+    var lh = document.getElementById('d-lh');
+    if(!lh) return;
+    lh.addEventListener('input', syncFirstLayerRange);
+    // Capture, so the re-clamped value is part of the layer height's own edit.
+    lh.addEventListener('change', function(){
+      syncFirstLayerRange();
+      clampOptionalNumbers();
+      var el = document.getElementById('d-flh');
+      if(el && design.first_layer_height != null) el.value = design.first_layer_height;
+    }, true);
   })();
   bindNumber('d-spacing', 'spacing_factor');
 
@@ -4976,8 +5217,15 @@
   };
 
   function refreshLoopJitterRow(){
+    // Loop fabric only knows stagger and column (loop_fabric.py treats every
+    // other value as stagger); jitter acts on loop SITES over a textured STL.
+    var fabric = loopFabricActive();
     var row = document.getElementById('row-loop-jitter');
-    if(row) row.style.display = design.loop_align === 'jitter' ? '' : 'none';
+    if(row) row.style.display = (design.loop_align === 'jitter' && !fabric) ? '' : 'none';
+    var opt = document.querySelector('#d-loop-align option[value="jitter"]');
+    if(opt) opt.disabled = fabric;
+    var note = document.getElementById('loop-jitter-note');
+    if(note) note.style.display = (design.loop_align === 'jitter' && fabric) ? '' : 'none';
   }
 
   // Pushes the current design.loop_* fields into their DOM controls (used on
@@ -6083,7 +6331,7 @@
       row.appendChild(numField('Pattern twist (turns)', 'zo-ptwist', 'turns',
         z.pattern_twist != null ? z.pattern_twist : '', 0.25, -6, 6, 'inherit', function(inp){
           var v = inp.value === '' ? null : parseFloat(inp.value);
-          z.pattern_twist = (v == null || Number.isNaN(v)) ? null : v;
+          z.pattern_twist = (v == null || Number.isNaN(v)) ? null : clampAbs(v, ZONE_TWIST_MAX);
           previewArmed = true;
           persistDesign('zone:' + i + ':pattern_twist');
           schedulePreview();
@@ -6093,7 +6341,7 @@
       row.appendChild(numField('XY twist (turns)', 'zo-twist', 'turns',
         z.xy_twist != null ? z.xy_twist : '', 0.25, -6, 6, 'inherit', function(inp){
           var v = inp.value === '' ? null : parseFloat(inp.value);
-          z.xy_twist = (v == null || Number.isNaN(v)) ? null : v;
+          z.xy_twist = (v == null || Number.isNaN(v)) ? null : clampAbs(v, ZONE_TWIST_MAX);
           previewArmed = true;
           persistDesign('zone:' + i + ':xy_twist');
           schedulePreview();
@@ -6250,7 +6498,7 @@
     // of the whole design plus its synchronous localStorage.setItem plus
     // updateActiveSummary()'s chip-rebuild are far too heavy for that frame,
     // and were the actual cause of the drag "glitching" (a synchronous main-
-    // thread write on nearly every move). So mid-drag we only bump designRev
+    // thread write on nearly every move). So mid-drag we only refresh the badge
     // (keeps updateStaleBadge() honest live -- see its own call below) and
     // record which coalesce key is owed a real persist; the real persist
     // happens exactly once, at drag release, via flushZoneEdgePersist(). One
@@ -6259,7 +6507,6 @@
     // undo stack still gets exactly one entry holding the pre-drag state.
     if(zoneEdgeDragLive()){
       zoneEdgePersistPending = 'zoneaxis:' + idx;
-      designRev++;
       updateStaleBadge();
       // Skip schedulePreview() mid-drag: generatePreview() is heavy
       // synchronous math (full spiral-path recompute) and running it at
@@ -6498,17 +6745,11 @@
     updateRadiusSpeedScopeNote();   // initial state (pattern/mesh may already rule it out)
   })();
   bindSelect('d-filament', 'filament');
+  bindOptionalNumber('d-lwoverride', 'line_width');
   (function(){
     var el = document.getElementById('d-lwoverride');
-    if(!el) return;
-    if(design.line_width != null) el.value = design.line_width;
-    el.addEventListener('input', function(){
-      var v = parseFloat(el.value);
-      design.line_width = (el.value === '' || Number.isNaN(v)) ? null : v;
-      persistDesign('num:d-lwoverride');
-      widthEditor.draw();   // its mm readout depends on the nominal bead width
-    });
-    el.addEventListener('change', endHistRun);
+    // the width editor's mm readout depends on the nominal bead width
+    if(el) el.addEventListener('input', function(){ widthEditor.draw(); });
   })();
 
   // Optional temperature override. Blank = auto (the selected filament's own
@@ -6646,7 +6887,9 @@
       // shape/radius/Height, so a 64mm-wide, 5mm-tall mount previewed as a
       // 60mm cylinder and generated as a 5mm disc. preview_math.js reads
       // this to slice the real mesh instead.
-      mesh_texture_active: mesh && !meshModeIsSolid(design.mesh_base_mode)
+      mesh_texture_active: mesh && !meshModeIsSolid(design.mesh_base_mode),
+      // Parametric Orca-sliced base: the server ignores point edits with it.
+      hybrid_base: !mesh && design.hybrid_base_height > 0
     };
   }
 
@@ -6685,6 +6928,24 @@
       var meshHasHoles = !!(vc && vc.hole_layers > 0);
       var outlineOnly = meshLoaded && !meshModeIsSolid(design.mesh_base_mode);
       lossHint.style.display = (meshHasHoles && outlineOnly) ? '' : 'none';
+    }
+
+    // Which mode is live just changed or may have: keep every "this does not
+    // apply here" note in step with it.
+    updateZoneScopeNote();
+    updatePointEditScopeNote();
+    updateRadiusSpeedScopeNote();
+    refreshLoopJitterRow();
+    var hybridNote = document.getElementById('hybrid-preview-note');
+    if(hybridNote){
+      var hybridOn = !meshLoaded && design.hybrid_base_height > 0;
+      hybridNote.style.display = hybridOn ? '' : 'none';
+      hybridNote.textContent = !hybridOn ? ''
+        : design.pattern === 'loops'
+          ? 'The draft preview does not draw the solid base under loop fabric. ' +
+            'The print is solid up to about ' + design.hybrid_base_height + ' mm.'
+          : 'The draft shows the solid base (up to about ' + design.hybrid_base_height +
+            ' mm) as a plain outline: its walls and infill are not drawn.';
     }
 
     // Height is live in EVERY mode, including Texture the whole model: the
@@ -7398,7 +7659,16 @@
         design.bed_center = [PRINTER_BEDS[design.printer][0]/2, PRINTER_BEDS[design.printer][1]/2];
       }
       if(typeof refreshMeshBasePreview === 'function') refreshMeshBasePreview();
+      // The bar must describe the printer whose limits are in force.
+      updateMachineSummary();
+      updatePrinterMeta();
     }
+    // The filament drives the temperatures the printer is told to heat to, so
+    // the control has to follow a load, an undo and "Start new design".
+    populateFilamentSelect(design.filament || 'pla');
+    syncFilamentTitle();
+    syncFilamentBarLabel();
+    syncFirstLayerRange();
     document.getElementById('d-shape').value = design.shape;
     document.getElementById('d-radius').value = design.radius;
     document.getElementById('d-height').value = design.height;
@@ -7579,6 +7849,21 @@
     activateSilMode(design.sil_mode || 'sym');
   }
 
+  // Put the selected printer's ceilings on the controls for the design that
+  // was just merged. The DOM is written first: applyPrinterCaps() clamps what
+  // the inputs and the amp editor HOLD back into `design`, so stale values
+  // left there would overwrite the loaded ones.
+  function applyLoadedLimits(){
+    updateLoopControlsFromDesign();
+    [['d-nozzletemp', 'nozzle_temp'], ['d-bedtemp', 'bed_temp']].forEach(function(p){
+      var el = document.getElementById(p[0]);
+      if(el) el.value = design[p[1]] != null ? design[p[1]] : '';
+    });
+    ampEditor.setProfile(design.amp_profile);
+    syncMeshBaseBlendMax();
+    applyPrinterCaps();
+  }
+
   // Save design as a .trident file download -- still plain JSON text under
   // the hood (the extension is a naming/recognition convention only, not a
   // different serialization), wrapped in a small envelope so the edit-
@@ -7671,7 +7956,7 @@
     reader.onload = function(ev){
       try {
         var loaded = JSON.parse(ev.target.result);
-        if(!loaded || typeof loaded !== 'object') throw new Error('not an object');
+        if(!isPlainObject(loaded)) throw new Error('not a design file (expected a JSON object)');
         var badPath = findNonFiniteNumber(loaded, '');
         if(badPath) throw new Error('non-finite value at ' + badPath + ' (NaN/Infinity are not valid design values)');
         // Detected by SHAPE, never by file extension -- #load-design-file
@@ -7679,8 +7964,10 @@
         // identically as text; only their CONTENTS differ. No key of
         // `design` is named "format" or "design", so this is a safe
         // discriminator against a bare old-format design file.
-        var isEnv = loaded.format === TRIDENT_FORMAT && loaded.design && typeof loaded.design === 'object';
+        var isEnv = loaded.format === TRIDENT_FORMAT;
         var src = isEnv ? loaded.design : loaded;
+        if(!isPlainObject(src)) throw new Error('the file holds no design');
+        var cleaned = sanitizeDesign(src);
         if(isEnv && +loaded.format_version > TRIDENT_FORMAT_VERSION){
           alert('This .trident file was saved by a newer version -- some information may not be shown.');
         }
@@ -7697,7 +7984,8 @@
         } else {
           histLabelOnce = 'imported ' + fname + ' (no edit history in file)';
         }
-        for(var k in src){ if(design.hasOwnProperty(k)) design[k] = src[k]; }
+        var prevPrinter = design.printer;
+        for(var k in cleaned.values){ if(design.hasOwnProperty(k)) design[k] = cleaned.values[k]; }
         // See SELECT_BACKED_FIELDS' own comment near the top of this file --
         // a loaded .trident/.json file is exactly as untrusted as a resumed
         // localStorage session for this purpose (more so: it can be edited
@@ -7713,7 +8001,29 @@
         // applyDesignToUI() (which writes it straight into an <input> with
         // no validation of its own, same as the select case above) or the
         // preview math that runs right after.
+        var notes = [];
+        // A printer this browser does not have would leave the previous
+        // printer's limits on screen under another name. Keep the printer
+        // that IS selected, and say so.
+        if(Object.keys(PRINTER_BEDS).length &&
+           !Object.prototype.hasOwnProperty.call(PRINTER_BEDS, design.printer)){
+          notes.push('This design names printer "' + design.printer + '", which is not in this ' +
+            'browser. The selected printer was kept: limits and G-code are for it.');
+          design.printer = prevPrinter;
+        }
+        // Order matters: printer and height first, then that machine's caps,
+        // THEN the numbers are checked against them.
+        applyLoadedLimits();
+        var before = JSON.stringify(design);
         repairNumericFields();
+        clampOptionalNumbers();
+        var was = JSON.parse(before);
+        Object.keys(was).forEach(function(f){
+          if(JSON.stringify(was[f]) !== JSON.stringify(design[f]) &&
+             cleaned.reset.indexOf(f) === -1) cleaned.reset.push(f);
+        });
+        if(cleaned.reset.length) notes.push(resetNotice('this file', cleaned.reset));
+        showDesignNotice(notes.join(' '));
         applyDesignToUI();
         if(isEnv && loaded.history && loaded.history.length && typeof openHistoryModal === 'function'){
           openHistoryModal();
@@ -7891,7 +8201,9 @@
   // Used by the page-load restore and by the Generate retry: in both cases the
   // OLD mesh_id is gone from the server's cache, so the bytes must be re-sent
   // to earn a new one -- the id is the server's handle, not ours to reissue.
-  // Returns the new mesh_id, or null (caller decides how loud to be).
+  // Returns the upload's result, or null (caller decides how loud to be). It
+  // does NOT touch meshState: the caller adopts it with adoptMesh() only after
+  // checking that the mesh was not cleared or replaced while this was in flight.
   function reuploadMeshBytes(arrayBuffer, filename){
     return apiFetch('/api/upload_mesh', {
       method: 'POST',
@@ -7899,12 +8211,14 @@
       body: arrayBuffer
     }).then(function(r){ return r.json(); }).then(function(data){
       if(!data || data.error || !data.mesh_id) return null;
-      meshState.mesh_id = data.mesh_id;
-      meshState.filename = filename || meshState.filename;
-      meshState.info = data;
-      meshState.arrayBuffer = arrayBuffer;
-      return data.mesh_id;
+      return { data: data, filename: filename, arrayBuffer: arrayBuffer };
     }).catch(function(){ return null; });
+  }
+  function adoptMesh(up){
+    meshState.mesh_id = up.data.mesh_id;
+    meshState.filename = up.filename || meshState.filename;
+    meshState.info = up.data;
+    meshState.arrayBuffer = up.arrayBuffer;
   }
 
   // Page-load restore: put the mesh back on the bed without the user having to
@@ -7943,12 +8257,13 @@
     var startEpoch = meshEpoch;
     return meshStoreGet().then(function(rec){
       if(!rec || !rec.bytes) return null;
-      return reuploadMeshBytes(rec.bytes, rec.filename).then(function(id){
+      return reuploadMeshBytes(rec.bytes, rec.filename).then(function(up){
         // The user cleared the mesh (or started a new design) while this was
         // still in flight -- applying this result now would silently put
         // back the exact mesh they just removed.
         if(meshEpoch !== startEpoch) return null;
-        if(!id) return null;
+        if(!up) return null;
+        adoptMesh(up);
         // Same calls uploadSTL() makes on success, in the same order --
         // including the usage reset, so a session already stuck in texture
         // mode recovers on its next load instead of restoring the mesh
@@ -7958,7 +8273,7 @@
         refreshShapeRows();
         if(typeof refreshMeshBasePreview === 'function') refreshMeshBasePreview();
         if(typeof applyDesignToUI === 'function') applyDesignToUI();
-        return id;
+        return meshState.mesh_id;
       });
     }).catch(function(){ return null; });
   }
@@ -7967,6 +8282,7 @@
   var stlFile = document.getElementById('stl-file');
   var stlStatusEl = document.getElementById('stl-status');
   var stlUploadSeq = 0;
+  var stlBusyEnd = null;   // ends the upload spinner that is currently showing
 
   if (stlDrop && stlFile) {
     stlDrop.addEventListener('click', function(){ stlFile.click(); });
@@ -8016,7 +8332,9 @@
     // runRevalidate() below: two rapid drops/picks must let only the LATER
     // one win, not whichever response happens to land first.
     var mySeq = ++stlUploadSeq;
+    if(stlBusyEnd) stlBusyEnd(null);    // a superseded upload never ends its own
     var end = beginBusy(null, stlStatusEl, 'Uploading and analyzing mesh...');
+    stlBusyEnd = end;
     var reader = new FileReader();
     reader.onload = function(e){
       if(mySeq !== stlUploadSeq) return; // superseded before the request even went out
@@ -8293,6 +8611,9 @@
   // assumption buried here.
   function clearMeshEverywhere(alsoStored){
     meshEpoch++;
+    // An upload still in flight must not land after this.
+    stlUploadSeq++;
+    if(stlBusyEnd) stlBusyEnd(null);
     meshState.mesh_id = null;
     meshState.filename = null;
     meshState.info = null;
@@ -8313,6 +8634,7 @@
     // Clearing the mesh can turn loops back into fabric (loop-fabric hides
     // base/brim/skirt) - re-evaluate those rows.
     refreshShapeRows();
+    updateStaleBadge();
   }
   // Exposed for viewer/dev_smoke.html, which asserts a "Start new design"
   // really does empty the plate.
@@ -8373,13 +8695,14 @@
       if (__customDef) {
         filamentKey = customFilamentBase(__customDef);
         customFilamentOverrides = __customDef;
-      } else {
-        // Deleted in another tab / cleared since this session loaded it --
-        // fall back and repair the UI so it stops pointing at a dead key.
-        filamentKey = 'pla';
-        design.filament = 'pla';
-        if (famSel) famSel.value = 'pla';
       }
+    }
+    if(missingFilament(design.filament)){
+      // Deleted in another tab, or from a file made elsewhere. No request is
+      // built at all: substituting PLA would heat for the wrong material.
+      populateFilamentSelect(design.filament);
+      syncFilamentBarLabel();
+      throw new Error(missingFilamentMessage(design.filament));
     }
     var body = {
       printer: design.printer || 'trident',
@@ -8758,10 +9081,10 @@
   // line and the legacy one-shot response carry the identical shape) to the
   // UI. Shared so the two paths can never diverge in what "success" means.
   //
-  // clickRev is designRev AS OF THE CLICK, not read live here -- see the
+  // clickRev is designKey() AS OF THE CLICK, not read live here -- see the
   // capture at the bottom of this function's one caller. Nothing disables
   // the design inputs while a generate is in flight, so if the user edits a
-  // parameter mid-request, stamping the LIVE designRev would mark G-code
+  // parameter mid-request, stamping the LIVE design would mark G-code
   // built from the OLD design as matching the NEW one: updateStaleBadge()
   // would then hide the "outdated" warning while the loaded/downloadable
   // G-code silently does not match what the panel shows. Given this
@@ -8787,7 +9110,7 @@
     // Warnings and notes keep today's flow untouched.
     if(window.setAppMode && shouldSwitchToViewer(j)) window.setAppMode('viewer');
     else if(!shouldSwitchToViewer(j) && typeof activateStep === 'function') activateStep('generate');
-    generatedRev = clickRev;          // the click-time revision, not the live one -- see above
+    generatedKey = clickRev;          // the click-time design, not the live one -- see above
     updateStaleBadge();
     reportEl.textContent = j.report || '';
     reportEl.style.display = 'block';
@@ -8976,15 +9299,27 @@
   function retryGenerateAfterMeshReupload(clickRev){
     statusEl.className = '';
     statusEl.textContent = 'Mesh expired on the server - re-sending it...';
+    var startEpoch = meshEpoch;
+    // True (handled) when the mesh changed under us: nothing is re-sent.
+    function changed(){
+      if(meshEpoch === startEpoch) return false;
+      statusEl.className = 'err';
+      statusEl.textContent = 'The mesh changed while it was being re-sent. Press Generate again.';
+      return true;
+    }
     var haveBytes = meshState.arrayBuffer
       ? Promise.resolve({ bytes: meshState.arrayBuffer, filename: meshState.filename })
       : meshStoreGet();
     return haveBytes.then(function(rec){
+      if(changed()) return true;
       if(!rec || !rec.bytes) return false;
-      return reuploadMeshBytes(rec.bytes, rec.filename).then(function(id){
-        if(!id) return false;
+      return reuploadMeshBytes(rec.bytes, rec.filename).then(function(up){
+        if(changed()) return true;
+        if(!up) return false;
+        adoptMesh(up);
         if(typeof refreshMeshBasePreview === 'function') refreshMeshBasePreview();
-        runGenerate(buildGenerateBody(), clickRev, true);
+        var body = buildRequestOrReport();
+        if(body) runGenerate(body, designKey(), true);
         return true;
       });
     }).catch(function(){ return false; });
@@ -9095,11 +9430,22 @@
     });
   }
 
+  // A request that cannot be built must say why, not do nothing.
+  function buildRequestOrReport(){
+    try { return buildGenerateBody(); }
+    catch(err){
+      statusEl.className = 'err';
+      statusEl.textContent = 'Cannot generate: ' + (err && err.message ? err.message : err);
+      return null;
+    }
+  }
+
   genBtn.addEventListener('click', function(){
-    // body and clickRev are captured together, frozen at click time, so the
-    // eventual response can only ever be stamped against the design it was
+    // body and the design key are captured together, frozen at click time, so
+    // the eventual response can only ever be stamped against the design it was
     // actually built from. See the comment in applyGenerateResult.
-    runGenerate(buildGenerateBody(), designRev, false);
+    var body = buildRequestOrReport();
+    if(body) runGenerate(body, designKey(), false);
   });
 
   dlBtn.addEventListener('click', function(){
@@ -9121,11 +9467,12 @@
     exportStlBtn.addEventListener('click', function(){
       // body is a click-time snapshot, same as Generate's -- but unlike
       // Generate, this handler never stamps a "matches the current design"
-      // claim anywhere (no generatedRev-equivalent, no stale badge for
+      // claim anywhere (no generatedKey-equivalent, no stale badge for
       // STL), so there is nothing here for a mid-request edit to make
       // dishonest: the download is simply whatever body says, and that was
       // frozen the moment this click fired.
-      var body = buildGenerateBody();
+      var body = buildRequestOrReport();
+      if(!body) return;
       exportStlBtn.disabled = true;
       statusEl.className = ''; statusEl.textContent = 'exporting STL...';
       apiFetch('/api/export_stl', {

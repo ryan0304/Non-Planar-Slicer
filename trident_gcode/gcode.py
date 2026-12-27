@@ -8,6 +8,7 @@ clamping so the Z axis is never asked to exceed ``max_z_velocity``.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 from .profile import PrinterProfile
@@ -89,6 +90,11 @@ class GcodeWriter:
     _lh_clamp_events: int = 0
     _width_clamp_events: int = 0
     _temp_clamp_events: int = 0
+    # Wall points raised by paths.floor_z() (set by the generators).
+    z_floor_events: int = 0
+    # Those layer-height clamps that are only a wall's flat lead-out turn
+    # closing up, not a fault worth raising in the report.
+    lh_design_clamps: int = 0
     _last_fan_frac: float | None = None
     # Unit XY direction of the last EXTRUDING move, for the wipe direction
     # (wipe moves opposite the bead just laid). None until the first
@@ -107,13 +113,12 @@ class GcodeWriter:
                    f"layer_height={self.layer_height}")
         self._emit(f"; max_z_velocity={p.max_z_velocity} mm/s (feedrate clamped to honour this)")
         self._emit("")
+        nozzle_t, bed_t = self.clamped_temps()
         # Never hand the profile's start_gcode a temperature above what the
         # printer's own heaters are rated for -- a custom-imported profile's
         # max_nozzle_temp/max_bed_temp is the safety ceiling, and clamping
         # here (rather than raising) keeps a slightly-too-hot filament choice
         # from aborting generation; the user just gets a visible NOTE instead.
-        nozzle_t = min(self.nozzle_temp, p.max_nozzle_temp)
-        bed_t = min(self.bed_temp, p.max_bed_temp)
         if nozzle_t != self.nozzle_temp:
             self._emit(f"; NOTE: nozzle temp {self.nozzle_temp:.0f} clamped to printer max {p.max_nozzle_temp:.0f}")
             self._temp_clamp_events += 1
@@ -135,10 +140,64 @@ class GcodeWriter:
         self._emit("")
         return self
 
+    def clamped_temps(self) -> tuple[float, float]:
+        """(nozzle, bed) temperatures held to the profile's heater ceilings.
+        Non-finite values are refused: min() would pass a NaN straight on."""
+        for name, v in (("nozzle", self.nozzle_temp), ("bed", self.bed_temp)):
+            if not math.isfinite(v):
+                raise ValueError(f"{name} temperature {v!r} is not a finite number")
+        return (min(self.nozzle_temp, self.profile.max_nozzle_temp),
+                min(self.bed_temp, self.profile.max_bed_temp))
+
+    def _bounded_end_gcode(self) -> list[str]:
+        """The profile's end G-code with its Z moves held inside the machine.
+
+        A relative lift is cut to the headroom left under z_max (never below
+        zero, so the nozzle is never sent down into the part). An absolute Z
+        is held to z_max and never below the top of what was printed. Lines
+        that need no change are passed through untouched. A macro (PRINT_END)
+        cannot be inspected and is left alone.
+        """
+        lines = self.profile.end_gcode.splitlines()
+        if not self._has_position:
+            return lines
+        z_max = self.profile.z_max
+        top = max(self._bounds[5], self._z)
+        z = self._z
+        relative = False
+        out = []
+        for line in lines:
+            code, sep, note = line.partition(";")
+            up = code.upper()
+            head = re.match(r"\s*([GM])0*(\d+)", up)
+            word = head.group(1) + head.group(2) if head else ""
+            if word == "G91":
+                relative = True
+            elif word == "G90":
+                relative = False
+            elif word in ("G0", "G1"):
+                m = re.search(r"Z\s*([-+]?(?:\d+\.?\d*|\.\d+))", up)
+                if m:
+                    asked = float(m.group(1))
+                    if relative:
+                        room = math.floor(max(z_max - z, 0.0) * 1e4 + 1e-6) / 1e4
+                        new = min(asked, room)
+                        z += new
+                    else:
+                        new = min(max(asked, math.ceil(top * 1e4 - 1e-6) / 1e4), z_max)
+                        z = new
+                    if new != asked:
+                        line = (code[:m.start(1)] + f"{new:g}" + code[m.end(1):]
+                                + sep + note)
+                        if not sep:
+                            line += "  ; Z bounded to the machine"
+            out.append(line)
+        return out
+
     def footer(self) -> "GcodeWriter":
         self._emit("")
         p = self.profile
-        for line in p.end_gcode.splitlines():
+        for line in self._bounded_end_gcode():
             self._emit(line)
         self._emit(f"; total filament: {self._total_e:.1f} mm")
         return self
@@ -158,6 +217,7 @@ class GcodeWriter:
         layer_height_override: float | None = None,
         flow_override: float = 1.0,
         line_width_override: float | None = None,
+        clamp_by_design: bool = False,
     ) -> None:
         if not self._has_position:
             # Nothing to extrude from yet; just position.
@@ -175,6 +235,8 @@ class GcodeWriter:
             clamped = min(max(layer_height_override, lo), hi)
             if clamped != layer_height_override:
                 self._lh_clamp_events += 1
+                if clamp_by_design:
+                    self.lh_design_clamps += 1
             lh = clamped
         # Variable line width: same contract as layer_height_override -- an
         # absolute mm value clamped to a band around nominal, used for BOTH the
@@ -198,7 +260,9 @@ class GcodeWriter:
         # The extra first-layer flow factor raises the volume per mm, so fold it
         # into the flow cap too or the hotend could be out-run.
         if self.max_volumetric_speed > 0.0:
-            area = lw * lh * flow_override
+            # flow_multiplier raises the melted volume too. max(1.0, ...) so
+            # including it can only ever slow a move.
+            area = lw * lh * flow_override * max(1.0, self.flow_multiplier)
             if area > 0.0:
                 req = min(req, self.max_volumetric_speed / area)
         allowed = self._allowed_speed(x, y, z, req)
@@ -218,10 +282,13 @@ class GcodeWriter:
         self._emit(f"G1 Z{z:.4f} F{_feedrate_word(f)}  ; initial safe lift")
         self._z = z
 
-    def retract(self, mm: float | None = None, speed: float | None = None) -> None:
+    def retract(self, mm: float | None = None, speed: float | None = None,
+                wipe: bool = True) -> None:
+        """``wipe=False`` keeps the retract in place even with wipe enabled,
+        for callers that depend on the nozzle not moving (a stitch crown)."""
         mm = self.retraction_length if mm is None else mm
         speed = self.retraction_speed if speed is None else speed
-        if (self.wipe_enabled and self.wipe_distance > 0.0
+        if (wipe and self.wipe_enabled and self.wipe_distance > 0.0
                 and self._has_position and self._last_extrude_dir is not None):
             self._wipe_retract(mm, speed)
             return
@@ -428,6 +495,11 @@ class GcodeWriter:
     def moves(self) -> list:
         """Recorded moves as (x, y, z, extruding, speed_mm_s) tuples."""
         return self._moves
+
+    @property
+    def has_position(self) -> bool:
+        """False until a real XY move has been emitted."""
+        return self._has_position
 
     @property
     def position(self) -> tuple[float, float, float]:

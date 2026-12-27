@@ -9,6 +9,7 @@
 
   var SEEN_KEY = 'trident-guide-seen';
   var DESIGN_KEY = 'design-state';
+  var PENDING_KEY = 'trident-guide-pending';   // auto-opened, not yet closed
 
   var modal = document.getElementById('guide-modal');
   if(!modal) return;
@@ -34,7 +35,10 @@
   var dots = Array.prototype.slice.call(dotsWrap.querySelectorAll('.guide-dot'));
 
   function markSeen(){
-    try { localStorage.setItem(SEEN_KEY, '1'); } catch(e){}
+    try {
+      localStorage.setItem(SEEN_KEY, '1');
+      localStorage.removeItem(PENDING_KEY);
+    } catch(e){}
   }
 
   function renderSlide(){
@@ -385,7 +389,19 @@
   try { seen = !!localStorage.getItem(SEEN_KEY); } catch(e){ seen = true; }       // fail closed
   try { hasDesign = !!localStorage.getItem(DESIGN_KEY); } catch(e){ hasDesign = true; } // fail closed
   var isTopLevel = (window.top === window.self);
-  if(!seen && !hasDesign && isTopLevel){
+  // The app autosaves within a second of loading, so after a reload of an
+  // unfinished first visit "a design is stored" no longer means "returning
+  // user". The pending mark remembers that the guide was never closed.
+  var pending = false;
+  try { pending = !!localStorage.getItem(PENDING_KEY); } catch(e){}
+  // A function so dev_smoke.html can check the rule (it cannot see the guide
+  // itself: it is framed, and the guide never auto-opens while framed).
+  function shouldAutoOpen(seen, hasDesign, pending, isTopLevel){
+    return !seen && (!hasDesign || pending) && isTopLevel;
+  }
+  window.__guideShouldAutoOpen = shouldAutoOpen;
+  if(shouldAutoOpen(seen, hasDesign, pending, isTopLevel)){
+    try { localStorage.setItem(PENDING_KEY, '1'); } catch(e){}
     openGuide(triggerBtn);
   }
 })();

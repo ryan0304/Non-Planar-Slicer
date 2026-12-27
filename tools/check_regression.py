@@ -453,6 +453,11 @@ def run_hybrid_print_case(tmpdir: Path) -> tuple[bool, str]:
     )
     real_slice = hybrid.slice_stl_to_gcode
     hybrid.slice_stl_to_gcode = _fake_slice
+    # The fixture tops out at z=0.4 while this case plans a 0.6 seam -- fake
+    # input the live seam-height check rightly refuses. Skipped here only, so
+    # the locked bytes stay as they are; test_hybrid.py covers the check.
+    real_check = hybrid._check_seam_height
+    hybrid._check_seam_height = lambda *a: None
     try:
         hybrid.build_hybrid_print(
             writer,
@@ -467,6 +472,7 @@ def run_hybrid_print_case(tmpdir: Path) -> tuple[bool, str]:
         return False, f"build_hybrid_print raised {type(e).__name__}: {e}"
     finally:
         hybrid.slice_stl_to_gcode = real_slice
+        hybrid._check_seam_height = real_check
 
     out = tmpdir / ref_name
     writer.save(str(out))
@@ -613,6 +619,11 @@ def run_loop_hybrid_print_case(tmpdir: Path) -> tuple[bool, str]:
                     stitch_mode="dip")
     real_slice = hybrid.slice_stl_to_gcode
     hybrid.slice_stl_to_gcode = _fake_slice
+    # The fixture tops out at z=0.4 while this case plans a 0.6 seam -- fake
+    # input the live seam-height check rightly refuses. Skipped here only, so
+    # the locked bytes stay as they are; test_hybrid.py covers the check.
+    real_check = hybrid._check_seam_height
+    hybrid._check_seam_height = lambda *a: None
     try:
         hybrid.build_loop_hybrid_print(
             writer,
@@ -627,6 +638,7 @@ def run_loop_hybrid_print_case(tmpdir: Path) -> tuple[bool, str]:
         return False, f"build_loop_hybrid_print raised {type(e).__name__}: {e}"
     finally:
         hybrid.slice_stl_to_gcode = real_slice
+        hybrid._check_seam_height = real_check
 
     out = tmpdir / ref_name
     writer.save(str(out))

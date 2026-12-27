@@ -27,6 +27,7 @@ from trident_gcode.gcode import GcodeWriter
 from trident_gcode.paths import SpiralSpec, circle
 from trident_gcode.generators import build_continuous_spiral
 from trident_gcode.analyze import analyze_gcode
+from trident_gcode import printer_store
 
 
 _FAILURES: list[str] = []
@@ -396,23 +397,11 @@ def test_cura_center_zero():
             "machine_depth": {"default_value": 200},
             "machine_height": {"default_value": 300},
             "machine_center_is_zero": {"default_value": True},
-            "machine_gcode_flavor": {"default_value": "Marlin"},
             "machine_start_gcode": {"default_value": "G28\nM83\nG92 E0\n"},
-            "machine_end_gcode": {"default_value": "M104 S0\nM140 S0\n"},
         },
     })
-    raw = parse_printer_config(text, "cura_center_zero.def.json")
-    check(raw.fmt == "cura_def_json", "cura_center_zero: detected format")
-    check("print_min_x" not in raw.fields and "print_max_x" not in raw.fields
-          and "print_min_y" not in raw.fields and "print_max_y" not in raw.fields,
-          "cura_center_zero: print range left unset by the parser rather than mangled")
-    check(any("machine_center_is_zero" in n for n in raw.notes),
-          "cura_center_zero: note added about the centred origin", str(raw.notes))
-
-    vr = validate_raw(raw)
-    check(vr.profile.print_min_x >= 0.0 and vr.profile.print_min_y >= 0.0,
-          "cura_center_zero: validator's default inset keeps print_min non-negative",
-          f"{vr.profile.print_min_x},{vr.profile.print_min_y}")
+    msg = _refusal(text, "cura_center_zero.def.json")
+    check("centre" in msg, "cura_center_zero: centred bed is refused, not guessed", msg)
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +452,7 @@ def test_hostile():
     # above only stays true while '#' is rewritten to ';'.
     commanded = [ln.strip() for ln in p.start_gcode.splitlines()
                  if ln.strip() and not ln.strip().startswith(";")]
-    check(not any("PRINT_START" in ln.split()[0].upper() for ln in commanded),
+    check(not any(ln.split()[0].upper() == "PRINT_START" for ln in commanded),
           "hostile: no line CALLS PRINT_START -- the '#PRINT_START' is a comment",
           str(commanded))
 
@@ -472,6 +461,11 @@ def test_hostile():
         if i.message.startswith("removed '")
     }
     check({"M502", "M851", "M303"} <= removed, "hostile: M502/M851/M303 stripped", str(removed))
+    check({"M500", "M112", "SAVE_CONFIG", "SET_GCODE_OFFSET"} <= removed,
+          "hostile: disguised spellings stripped", str(removed))
+    errs = " ".join(i.message for i in vr.issues if i.severity == "error")
+    check(all(w in errs for w in ("M82", "G91", "G20")),
+          "hostile: M82/G91/G20 are all errors", errs)
     # Commanded lines only, not a substring scan of the whole block: the
     # fixture's "#M502" is preserved as the comment ";M502" on purpose, and a
     # comment naming a dangerous code is exactly what must be allowed through
@@ -2825,6 +2819,297 @@ def test_surface_probe_slope_check():
     check(ok, "probe-slope: probe_radius=0 skips the check even with has_probe=True", msg)
 
 
+def _refusal(text: str, filename: str) -> str:
+    """The PrinterImportError message for ``text``, or "" if it parsed."""
+    try:
+        parse_printer_config(text, filename)
+    except PrinterImportError as e:
+        return str(e)
+    return ""
+
+
+_HEAD = "M190 S60\nM109 S200\nM83\n"
+
+
+def _start(line: str, base: str = "G28\n" + _HEAD):
+    clean, issues, stripped = sanitize_gcode(base + line, "start")
+    errors = [i.message for i in issues if i.severity == "error"]
+    return clean, errors, [ln for ln, _r in stripped]
+
+
+def test_blocked_command_spellings():
+    for line in ("M502;x", "N10 M502", "N10 M502*33", "M502*33", "M502P1", "M0502",
+                 "(x) M502", "( ) M500", "m 502", "M502.0", "/M502", "\ufeffM502",
+                 "n10m0112;x", "SAVE_CONFIG", "save_config ;now",
+                 "SET_GCODE_OFFSET Z=+5", "SET_GCODE_OFFSET Z=-.9e1",
+                 "SET_GCODE_OFFSET Z='-5'", 'set_gcode_offset z="5"',
+                 "SET_GCODE_OFFSET Z_ADJUST=+2", "SET_GCODE_OFFSET Z=nan",
+                 "SET_GCODE_OFFSET Z=abc", "SET_GCODE_OFFSET Z={z}"):
+        _clean, _errors, stripped = _start(line)
+        check(len(stripped) == 1, f"blocked spelling is stripped: {line!r}", str(stripped))
+    for line in ("M117 M502 done", "; M502", "(M502)", "M5020", "M5020 S1",
+                 "SET_GCODE_OFFSET Z=0.05", "SET_GCODE_OFFSET Z=-.5 MOVE=1",
+                 "SET_GCODE_OFFSET X=5", "MY_SAVE_CONFIG_HELPER", "BED_MESH_CALIBRATE",
+                 "PRINT_START BED={bed_temperature} NOZZLE={temperature}"):
+        _clean, errors, stripped = _start(line)
+        check(not stripped and not errors, f"harmless line survives: {line!r}",
+              f"{stripped} {errors}")
+
+
+def test_m82_spellings():
+    for line in ("M82", "N5 M82", "M082", "m82;abs", "N5 M82*10"):
+        _c, errors, _s = _start(line)
+        check(any("M82" in m for m in errors), f"M82 spelling is a hard error: {line!r}", str(errors))
+    for line in ("M117 M82", "; M82", "M820"):
+        _c, errors, _s = _start(line)
+        check(not errors, f"not M82: {line!r}", str(errors))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a.gcode")
+        for mode in ("N5 M82", "M082"):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("M83\n" + mode + "\nG92 E0\nG1 X10 Y10 E5 F600\nG1 X20 E5\n")
+            absolute = analyze_gcode(path).filament_mm
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("M83\nM82\nG92 E0\nG1 X10 Y10 E5 F600\nG1 X20 E5\n")
+            check(absolute == analyze_gcode(path).filament_mm,
+                  f"analyze reads {mode!r} as M82")
+
+
+def test_homing_and_final_modal_state():
+    for block in ("G28 X", "G28 X0 Y0", "G28.1", "CLEAR_PRINT_START", "PRINT_START_PREHEAD",
+                  "_PRINT_START_HELPER", "DEFINE_PRINT_START_X", "M117 PRINT_START",
+                  "(G28)", "MY_MACRO"):
+        _c, errors, _s = _start(block, base=_HEAD)
+        check(any("never homes" in m and "Add a G28" in m for m in errors),
+              f"does not count as homing: {block!r}", str(errors))
+    for block in ("G28", "N1 G28", "g28", "G28 O", "G28 X Y\nG28 Z", "G28 XY\nG28 Z0",
+                  "START_PRINT", "PRINT_BEGIN", "print_start BED=60", "MY_MACRO\nG28"):
+        _c, errors, _s = _start(block, base=_HEAD)
+        check(not errors, f"counts as homing: {block!r}", str(errors))
+    for tail, word in (("G91", "G91"), ("G91\nG1 Z5", "G91"), ("G20", "G20")):
+        _c, errors, _s = _start(tail)
+        check(any(word in m for m in errors), f"ending {tail!r} is an error", str(errors))
+    for tail in ("G91\nG1 Z5\nG90", "G20\nG21", "; G91", "M117 G20"):
+        _c, errors, _s = _start(tail)
+        check(not errors, f"ending {tail!r} is fine", str(errors))
+    for key, prof in PRINTER_PROFILES.items():
+        _c, issues, _s = sanitize_gcode(prof.start_gcode, "start")
+        errors = [i.message for i in issues if i.severity == "error"]
+        check(not errors, f"built-in start G-code passes: {key}", str(errors))
+
+
+def test_non_finite_area_and_probe():
+    base = {"name": "x", "bed_size_x": 200, "bed_size_y": 200, "z_max": 200,
+            "start_gcode": "G28\n" + _HEAD, "has_probe": True, "probe_dx": 3,
+            "probe_dy": 20, "print_min_x": 5, "print_max_x": 150,
+            "print_min_y": 5, "print_max_y": 150}
+    check(validate_profile_dict(base).ok, "non-finite: finite control validates")
+    numeric = [f for f, v in asdict(TRIDENT).items()
+               if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    for field in numeric:
+        for bad in (float("nan"), "nan", float("inf"), "-inf"):
+            vr = validate_profile_dict(dict(base, **{field: bad}))
+            value = getattr(vr.profile, field)
+            check(not vr.ok and value == value and abs(value) != float("inf"),
+                  f"non-finite refused: {field}={bad!r}", f"ok={vr.ok} -> {value}")
+    for token in ("NaN", "Infinity", "-Infinity"):
+        msg = _refusal('{"schema": "trident-printer/1", "profile": {"probe_clearance": %s}}'
+                       % token, "p.json")
+        check("non-finite" in msg, f"JSON import refuses bare {token}", msg)
+    env = os.environ.get("TRIDENT_PRINTER_DIR")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["TRIDENT_PRINTER_DIR"] = tmp
+        try:
+            for key, token in (("custom_bad", "NaN"), ("custom_good", "2.0")):
+                with open(os.path.join(tmp, key + ".json"), "w", encoding="utf-8") as fh:
+                    fh.write('{"profile": %s, "meta": {"n": %s}}' % (json.dumps(base), token))
+            printer_store._invalidate_cache()
+            found = sorted(printer_store.list_custom())
+            check(found == ["custom_good"], "store loader skips a file holding NaN", str(found))
+        finally:
+            if env is None:
+                del os.environ["TRIDENT_PRINTER_DIR"]
+            else:
+                os.environ["TRIDENT_PRINTER_DIR"] = env
+            printer_store._invalidate_cache()
+
+
+def test_heater_placeholders():
+    text = ("G28\nM190 S{material_bed_temperature}\nM190 S{material_bed_temperature_layer_0}\n"
+            "M109 S{material_print_temperature}\nM109 S{material_print_temperature_layer_0}\n"
+            "M140 S[bed_temperature_initial_layer[initial_no_support_extruder]]\n"
+            "M104 S[first_layer_temperature[initial_tool]]\nM83\n")
+    clean, issues, _s = sanitize_gcode(text, "start")
+    check(not [i for i in issues if i.severity == "error"] and "material_" not in clean
+          and "initial_" not in clean, "slicer temperature placeholders are mapped", clean)
+    for line in ("M109 S{print_temp}", "M190 S[chamber_temp]", "M104 S{temperature[0]+5}",
+                 "N3 M140 S{x}", "M109 T[initial_extruder] S200"):
+        _c, errors, _s = _start(line)
+        check(any("placeholder" in m for m in errors),
+              f"unfilled heater placeholder is an error: {line!r}", str(errors))
+    _c, issues, _s = sanitize_gcode("M104 S{print_temp}", "end")
+    check(any(i.severity == "error" for i in issues), "unfilled heater placeholder in end G-code")
+    for line in ("M117 {print_temp}", "M109 S200 ; {print_temp}", "M106 S{fan}"):
+        _c, errors, _s = _start(line)
+        check(not errors, f"placeholder outside a heater command: {line!r}", str(errors))
+
+
+def _klipper(body: str = "  G28\n", printer: str = "", stepper_x: str = "position_max: 250\n",
+             extra: str = "") -> str:
+    return ("[printer]\nkinematics: corexy\n" + printer +
+            "[stepper_x]\n" + stepper_x +
+            "[stepper_y]\nposition_max: 210\n[stepper_z]\nposition_max: 220\n" + extra +
+            "[gcode_macro PRINT_START]\ngcode:\n" + body)
+
+
+def test_klipper_macro_comments_and_notes():
+    raw = parse_printer_config(_klipper(
+        "  G28\n  # M109 S{params.EXTRUDER}\n  M117 hi ; {params.BED}\n"), "p.cfg")
+    check(not raw.fields["start_gcode"].value.startswith("PRINT_START")
+          and "M117 hi" in raw.fields["start_gcode"].value,
+          "commented params.X does not synthesize a call", raw.fields["start_gcode"].value)
+    raw = parse_printer_config(_klipper("  G28\n  M109 S{params.EXTRUDER}\n"), "p.cfg")
+    check(raw.fields["start_gcode"].value.startswith("PRINT_START EXTRUDER="),
+          "a real params.X still synthesizes a call")
+    check(not any("G28" in n or "M82" in n for n in raw.notes), "clean macro gets no notes",
+          str(raw.notes))
+    raw = parse_printer_config(_klipper("  # G28\n  M82\n  M109 S{params.EXTRUDER}\n"), "p.cfg")
+    check(any("no G28" in n for n in raw.notes), "note: macro has no G28", str(raw.notes))
+    check(any("M82" in n for n in raw.notes), "note: macro contains M82", str(raw.notes))
+
+
+def test_klipper_case_bom_and_travel():
+    text = _klipper(printer="Max_Z_Velocity: 7\n").replace("[printer]", "[Printer]")
+    for label, variant in (("mixed case", text), ("BOM", "\ufeff" + text)):
+        p = validate_raw(parse_printer_config(variant, "p.cfg")).profile
+        check(p.max_z_velocity == 7.0, f"klipper {label}: max_z_velocity 7 is kept",
+              str(p.max_z_velocity))
+    for label, extra, want in (
+            ("positive position_min", "", (20.0, 245.0)),
+            ("mesh below position_min", "[bed_mesh]\nmesh_min: 10,10\nmesh_max: 200,200\n",
+             (20.0, 200.0))):
+        p = validate_raw(parse_printer_config(_klipper(
+            stepper_x="position_min: 20\nposition_max: 250\n", extra=extra), "p.cfg")).profile
+        check((p.print_min_x, p.print_max_x) == want, f"klipper {label}",
+              f"{p.print_min_x},{p.print_max_x}")
+    msg = _refusal(_klipper(stepper_x="position_min: -100\nposition_max: 100\n"), "p.cfg")
+    check("centre" in msg, "klipper centred bed is refused", msg)
+    p = validate_raw(parse_printer_config(_klipper(
+        stepper_x="position_min: -10\nposition_max: 250\n"), "p.cfg")).profile
+    check((p.bed_size_x, p.print_min_x) == (250.0, 5.0),
+          "klipper small negative position_min (purge room) still imports")
+
+
+def test_orca_and_prusa_areas_and_axis_limits():
+    def orca(**extra):
+        return json.dumps(dict({"type": "machine", "printable_height": "250",
+                                "printable_area": ["0x0", "220x0", "220x200", "0x200"]}, **extra))
+
+    p = validate_raw(parse_printer_config(orca(), "o.json")).profile
+    check((p.bed_size_x, p.bed_size_y, p.print_max_x) == (220.0, 200.0, 220.0),
+          "orca multi-element printable_area is joined", f"{p.bed_size_x},{p.bed_size_y}")
+    msg = _refusal(orca(printable_area=["-100x-100", "100x-100", "100x100", "-100x100"]), "o.json")
+    check("centre" in msg, "orca centred bed is refused", msg)
+
+    def prusa(shape, extra=""):
+        return f"bed_shape = {shape}\nmax_print_height = 200\n{extra}"
+
+    msg = _refusal(prusa("-100x-100,100x-100,100x100,-100x100"), "p.ini")
+    check("centre" in msg, "prusa centred bed is refused", msg)
+    p = validate_raw(parse_printer_config(prusa("30x40,250x40,250x210,30x210"), "p.ini")).profile
+    check((p.print_min_x, p.print_min_y, p.print_max_x) == (30.0, 40.0, 245.0),
+          "prusa bed_shape minimum is honoured", f"{p.print_min_x},{p.print_min_y}")
+    p = validate_raw(parse_printer_config(prusa("0x0,250x0,250x210,0x210"), "p.ini")).profile
+    check((p.print_min_x, p.print_max_x) == (5.0, 245.0),
+          "prusa corner-origin bed keeps the default inset")
+
+    for x, y in (("500", "100"), ("100", "500")):
+        cura = json.dumps({"version": 2, "inherits": "fdmprinter", "overrides": {
+            "machine_max_feedrate_x": {"default_value": float(x)},
+            "machine_max_feedrate_y": {"default_value": float(y)},
+            "machine_max_acceleration_x": {"default_value": float(x)},
+            "machine_max_acceleration_y": {"default_value": float(y)}}})
+        for label, text, name in (
+                ("orca", orca(machine_max_speed_x=[x], machine_max_speed_y=[y],
+                              machine_max_acceleration_x=[x], machine_max_acceleration_y=[y]),
+                 "o.json"),
+                ("cura", cura, "c.def.json"),
+                ("prusa", prusa("0x0,200x0,200x200,0x200",
+                                f"machine_max_feedrate_x = {x}\nmachine_max_feedrate_y = {y}\n"
+                                f"machine_max_acceleration_x = {x}\n"
+                                f"machine_max_acceleration_y = {y}\n"), "p.ini")):
+            p = validate_raw(parse_printer_config(text, name)).profile
+            check((p.max_velocity, p.max_accel) == (100.0, 100.0),
+                  f"{label}: slower of X={x}/Y={y} wins", f"{p.max_velocity},{p.max_accel}")
+
+
+def test_position_redefinition_and_endstops():
+    for line in ("G92 X0", "G92 Y10 E0", "G92", "N4 g92x0", "M211 S0", "M211S0;x",
+                 "M564 S0", "M428", "M665 L250", "M666 X-1", "RUN_SHELL_COMMAND CMD=x"):
+        _c, _e, stripped = _start(line)
+        check(len(stripped) == 1, f"stripped from start: {line!r}", str(stripped))
+    for line in ("G92 Z0", "G92 Z-0.25", "G92 X0 Y0 Z0", "g92z5"):
+        clean, errors, stripped = _start(line)
+        check(any("G92" in m.upper() for m in errors) and not stripped and line in clean,
+              f"start G92 with Z is an error, not silently removed: {line!r}", str(errors))
+        _c, _i, removed = sanitize_gcode("M104 S0\n" + line, "end")
+        check(len(removed) == 1, f"stripped from end: {line!r}", str(removed))
+    for line in ("G92 E0", "g92e0", "M211 S1", "M211", "SET_GCODE_OFFSET Z=0",
+                 "; G92 Z0", "(M211 S0)", "M117 G92 Z0", "M117 M211 S0",
+                 "; M428", "M117 RUN_SHELL_COMMAND", "G92.1"):
+        for kind in ("start", "end"):
+            text = ("G28\n" + _HEAD if kind == "start" else "M104 S0\n") + line
+            _c, issues, stripped = sanitize_gcode(text, kind)
+            check(not stripped and not issues, f"{kind}: left alone: {line!r}",
+                  str([i.message for i in issues]))
+    for block in ("M211 X0 Y0 Z0", "M211 Z0", "M211 X0 Y0 Z0\nM211 Z1"):
+        _c, errors, _s = _start(block)
+        check(any("soft endstops off" in m for m in errors),
+              f"endstops left off is an error: {block!r}", str(errors))
+    for block in ("M211 S\nM211 X0 Y0 Z0\nM211 R", "M211 Z0\nM211 S1", "M211 Z0\nM211 Z1"):
+        _c, issues, stripped = sanitize_gcode("G28\n" + _HEAD + block, "start")
+        check(not stripped and [i.severity for i in issues] == ["warn"],
+              f"endstops restored is only a warning: {block!r}",
+              str([i.message for i in issues]))
+
+
+def test_z_offset_running_total():
+    def run(block):
+        clean, issues, stripped = sanitize_gcode("G28\n" + _HEAD + block, "start")
+        return len(stripped), [i.message for i in issues if "Z offset of" in i.message
+                               and not i.message.startswith("removed")]
+
+    for block, removed in (("SET_GCODE_OFFSET Z_ADJUST=-0.6\nSET_GCODE_OFFSET Z_ADJUST=-0.6", 1),
+                           ("SET_GCODE_OFFSET Z=0.9\nSET_GCODE_OFFSET Z_ADJUST=0.2", 1),
+                           ("SET_GCODE_OFFSET Z_ADJUST=.4\n" * 4, 2)):
+        n, _w = run(block)
+        check(n == removed, f"stacked offsets are stopped at 1 mm: {block!r}", str(n))
+    for block in ("SET_GCODE_OFFSET Z=-1", "SET_GCODE_OFFSET Z_ADJUST=0.05",
+                  "SET_GCODE_OFFSET Z_ADJUST=.5\nSET_GCODE_OFFSET Z_ADJUST=.5"):
+        n, warns = run(block)
+        check(n == 0 and len(warns) == 1, f"a kept offset is warned about: {block!r}",
+              f"{n} {warns}")
+    for block in ("SET_GCODE_OFFSET Z=0", "SET_GCODE_OFFSET Z=0.9\nSET_GCODE_OFFSET Z=0.9\n"
+                  "SET_GCODE_OFFSET Z=0", "; SET_GCODE_OFFSET Z=-1",
+                  "M117 SET_GCODE_OFFSET Z=-1"):
+        n, warns = run(block)
+        check(n == 0 and not warns, f"no offset in force, no warning: {block!r}",
+              f"{n} {warns}")
+
+
+def test_cooldown_detection():
+    def warned(line):
+        _c, issues, _s = sanitize_gcode(line, "end")
+        return any("heaters may be left on" in i.message for i in issues)
+
+    for line in ("M104 S045", "M104 S05", "M104 S0.5", "M117 PRINT_END", "PRINT_ENDED",
+                 "; M104 S0"):
+        check(warned(line), f"not a cooldown: {line!r}")
+    for line in ("M104 S0", "M140 S000", "m104s0", "N9 M140 S0", "M104 T1 S0",
+                 "PRINT_END", "TURN_OFF_HEATERS"):
+        check(not warned(line), f"cooldown: {line!r}")
+
+
 def main() -> int:
     test_klipper_trident()
     test_orca_machine()
@@ -2839,6 +3124,17 @@ def main() -> int:
     test_klipper_delegating_macro()
     test_auto_repair_start_gcode()
     test_comment_evasion()
+    test_blocked_command_spellings()
+    test_m82_spellings()
+    test_homing_and_final_modal_state()
+    test_non_finite_area_and_probe()
+    test_heater_placeholders()
+    test_klipper_macro_comments_and_notes()
+    test_klipper_case_bom_and_travel()
+    test_orca_and_prusa_areas_and_axis_limits()
+    test_cooldown_detection()
+    test_position_redefinition_and_endstops()
+    test_z_offset_running_total()
     test_sanitize_is_idempotent()
     test_non_finite_rejected()
     test_builtin_profiles_self_validate()

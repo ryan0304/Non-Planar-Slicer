@@ -32,12 +32,14 @@ import hashlib
 import json
 import math
 import os
+import re
+import socket
 import sys
 import tempfile
 import threading
 import time
 from collections import OrderedDict
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import unquote, urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 from trident_gcode import PRINTER_PROFILES, TRIDENT, GcodeWriter, PrinterProfile
@@ -129,9 +131,11 @@ def _get_profile(body):
     from dataclasses import replace
     sid = body.get("_session")
     requested = body.get("printer")
-    key = str(requested) if requested else DEFAULT_PRINTER_KEY
+    # Only absent/null mean "the default". "", 0 or false is a broken request,
+    # not a request for the Trident's limits.
+    key = DEFAULT_PRINTER_KEY if requested is None else requested
     profiles = printer_store.session_all_profiles(sid)
-    profile = profiles.get(key)
+    profile = profiles.get(key) if isinstance(key, str) else None
     if profile is None:
         raise ValueError(
             "unknown printer '%s'. Custom printers are held for the browser "
@@ -139,10 +143,14 @@ def _get_profile(body):
             "page to restore them, or re-import the printer config."
             % key)
     nozzle = body.get("nozzle")
-    if nozzle:
-        nd = float(nozzle)
-        if 0.1 <= nd <= 1.2:
-            profile = replace(profile, nozzle_diameter=nd)
+    if nozzle is not None and nozzle != "":     # "" is the UI's "auto"
+        try:
+            nd = None if isinstance(nozzle, bool) else float(nozzle)
+        except (TypeError, ValueError, OverflowError):
+            nd = None
+        if nd is None or not (0.1 <= nd <= 1.2):
+            raise ValueError("nozzle must be between 0.1 and 1.2 mm")
+        profile = replace(profile, nozzle_diameter=nd)
     return profile
 
 
@@ -368,6 +376,23 @@ XY_TWIST_MIN, XY_TWIST_MAX = -3.0, 3.0                  # #d-xytwist
 PATTERN_WAVES_MIN, PATTERN_WAVES_MAX = 1, 40            # #d-pwaves
 PATTERN_BANDS_MIN, PATTERN_BANDS_MAX = 0.0, 30.0        # #d-pbands
 MESH_SCALE_MIN, MESH_SCALE_MAX = 0.1, 10.0              # #mesh-scale
+PATTERN_TWIST_MIN, PATTERN_TWIST_MAX = -3.0, 3.0        # #d-ptwist
+ZONE_TWIST_MAX = 6.0            # zone editor's twist inputs are -6..6
+# Sanity floor for a requested radius/height (mm), not a machine limit. Well
+# under the UI's own minimum (10), so a small CLI-style part still works.
+SIZE_FLOOR_MM = 1.0
+# The curve editors create at most 24 points (designer.js MAX_PTS); every
+# generator sample walks the whole list.
+CURVE_MAX_POINTS = 256
+# Layers /api/mesh_profile will slice for a draft preview (500 mm at the
+# finest 0.1 mm mesh layer height).
+MESH_PROFILE_MAX_LAYERS = 5000
+# How long a request waits for a job slot before 503 (only when
+# TRIDENT_MAX_CONCURRENT_JOBS is set).
+JOB_WAIT_S = 5.0
+# Socket timeout while READING a request. Lifted once a response starts, see
+# Handler.end_headers.
+REQUEST_READ_TIMEOUT_S = 30.0
 # points_per_turn has no dedicated UI control (240 is the fixed default the
 # viewer sends); floor keeps a ring from degenerating into too few points to
 # trace the silhouette, ceiling matches _EXPORT_MAX_PPT so the G-code path can
@@ -570,7 +595,7 @@ def _num(body, key, default, lo, hi, *, kind=float, reject_nonpositive=False):
         return default
     try:
         value = kind(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("%s must be a number" % key)
     if reject_nonpositive and value <= 0:
         raise ValueError("%s must be greater than 0" % key)
@@ -579,6 +604,25 @@ def _num(body, key, default, lo, hi, *, kind=float, reject_nonpositive=False):
     if hi is not None:
         value = min(value, hi)
     return value
+
+
+def _dim(body, key, default):
+    """A radius/height: positive, at least SIZE_FLOOR_MM, no upper clamp."""
+    value = _num(body, key, default, None, None, reject_nonpositive=True)
+    if value < SIZE_FLOOR_MM:
+        raise ValueError("%s must be at least %g mm" % (key, SIZE_FLOOR_MM))
+    return value
+
+
+def _curve(body, key, default):
+    """A curve profile from the request: a bounded list of [t, value] pairs."""
+    raw = body.get(key) or default
+    if not isinstance(raw, list) or not all(isinstance(p, list) for p in raw):
+        raise ValueError("%s must be a list of [t, value] points" % key)
+    if len(raw) > CURVE_MAX_POINTS:
+        raise ValueError("%s has %d points; the limit is %d"
+                         % (key, len(raw), CURVE_MAX_POINTS))
+    return raw
 
 
 def _parse_star(body):
@@ -703,7 +747,24 @@ def _parse_point_protection(raw) -> ProtectionSpec | None:
     return ProtectionSpec(protect_bottom=pb, protect_top=pt, falloff=fo)
 
 
-def _parse_point_ffd(raw) -> FFDSpec | None:
+def _ffd_z_limit(body):
+    """The selected printer's z_amp_max, or None if no printer resolves (only
+    possible on a model export, which involves no machine)."""
+    try:
+        return amp_ceiling(_get_profile(body))
+    except (ValueError, TypeError):
+        return None
+
+
+def _ffd_z_was_capped(body) -> bool:
+    free = _parse_point_ffd(body.get("point_ffd"))
+    limit = _ffd_z_limit(body)
+    return (free is not None and limit is not None
+            and any(abs(c[2] * free.strength) > limit + 1e-9
+                    for row in free.cage for c in row))
+
+
+def _parse_point_ffd(raw, z_limit=None) -> FFDSpec | None:
     if not isinstance(raw, dict):
         return None
     cage = raw.get("cage")
@@ -741,6 +802,13 @@ def _parse_point_ffd(raw) -> FFDSpec | None:
     if not any_nonzero:
         return None
     strength = max(0.0, min(float(raw.get("strength", 1.0)), 2.0))
+    if z_limit is not None and strength > 0.0:
+        # |dz * strength| may not exceed the machine's z_amp_max; dx/dy keep
+        # the FFD_MAX_MM range.
+        cap = z_limit / strength
+        for row in cleaned:
+            for v in row:
+                v[2] = max(-cap, min(cap, v[2]))
     return FFDSpec(cage=cleaned, strength=strength)
 
 
@@ -774,7 +842,7 @@ def _parse_point_edit_specs(body):
     return (
         _parse_point_mask(body.get("point_mask")),
         _parse_point_protection(body.get("point_protection")),
-        _parse_point_ffd(body.get("point_ffd")),
+        _parse_point_ffd(body.get("point_ffd"), _ffd_z_limit(body)),
         _parse_point_smooth(body.get("point_smooth")),
         _parse_point_radial_push(body.get("point_radial_push")),
     )
@@ -873,17 +941,19 @@ def _parse_zone_overrides(raw, layer_height, height) -> tuple[list[ZoneOverride]
         r_twist_turns = None
         if "pattern_twist" in entry:
             r_twist_turns = _finite_float(entry.get("pattern_twist"))
-            # No clamp: the GLOBAL pattern_twist is itself unclamped
-            # (see the plain float(...) reads below), so clamping only the
-            # per-zone override would make a zone stricter than the global
-            # control for no reason, and any millimetre/turns ceiling here
-            # would be a bare constant, which CLAUDE.md forbids. The real
-            # risk (NaN/Inf) is already closed by _finite_float above and by
-            # _reject_nonfinite_tree at the request-body door.
-
         xy_twist_turns = None
         if "xy_twist" in entry:
             xy_twist_turns = _finite_float(entry.get("xy_twist"))
+
+        # Twist is bounded: a huge value winds the wall into long chords of
+        # extrusion through mid-air within a single turn.
+        twists = [r_twist_turns, xy_twist_turns]
+        for i, v in enumerate(twists):
+            if v is not None and abs(v) > ZONE_TWIST_MAX:
+                twists[i] = math.copysign(ZONE_TWIST_MAX, v)
+                notes.append("a zone override's twist was limited to +/-%g "
+                             "turns." % ZONE_TWIST_MAX)
+        r_twist_turns, xy_twist_turns = twists
 
         if (r_pattern is None and r_amp is None
                 and r_twist_turns is None and xy_twist_turns is None):
@@ -1259,6 +1329,24 @@ def _parse_mesh_hybrid_params(body, height):
     }
 
 
+def _env_positive_int(name, env=None):
+    """An optional hosting limit from the environment, or None when unset."""
+    env = os.environ if env is None else env
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        val = -1
+    if val <= 0:
+        sys.stderr.write(
+            "WARNING: %s=%r is not a positive integer; ignoring it "
+            "(no limit applied).\n" % (name, raw))
+        return None
+    return val
+
+
 # Both hybrid endpoints hardcode this rather than taking the request's own
 # points_per_turn (the parametric non-hybrid path's own control) -- named
 # once here so the pre-flight complexity estimate in
@@ -1291,26 +1379,9 @@ def _hybrid_complexity_limits(env=None):
     would fit. Render's own render.yaml sets TRIDENT_MAX_HYBRID_WALL_POINTS
     for that specific deployment; nothing here hardcodes a number for it.
     """
-    env = os.environ if env is None else env
-
-    def _positive_int(name):
-        raw = (env.get(name) or "").strip()
-        if not raw:
-            return None
-        try:
-            val = int(raw)
-        except ValueError:
-            val = -1
-        if val <= 0:
-            sys.stderr.write(
-                "WARNING: %s=%r is not a positive integer; ignoring it "
-                "(no limit applied).\n" % (name, raw))
-            return None
-        return val
-
     return (
-        _positive_int("TRIDENT_MAX_HYBRID_WALL_POINTS"),
-        _positive_int("TRIDENT_MAX_HYBRID_MESH_TRIANGLES"),
+        _env_positive_int("TRIDENT_MAX_HYBRID_WALL_POINTS", env),
+        _env_positive_int("TRIDENT_MAX_HYBRID_MESH_TRIANGLES", env),
     )
 
 
@@ -1788,7 +1859,7 @@ def _parse_loop_spec(body, profile, radius: float | None = None) -> LoopSpec | N
     cap_row = loop_row_ceiling(profile)
     floor_row = min(LOOP_MIN_MM, cap_row)
     floor_up = min(LOOP_MIN_MM, cap)
-    per_turn = int(body.get("loop_per_turn", 0))
+    per_turn = _num(body, "loop_per_turn", 0, None, None, kind=int)
     spacing_mm = float(body.get("loop_spacing_mm", 0) or 0)
     if spacing_mm > 0 and radius:
         per_turn = int(round(2.0 * math.pi * radius / max(spacing_mm, 1.0)))
@@ -1843,6 +1914,43 @@ def _append_extra_issues(report_text, issues_extra):
     return "\n".join(lines)
 
 
+def _writer_issues(writer, body):
+    """Things the writer changed on the way out, which the G-code alone does
+    not show. All of them must reach the visible report."""
+    out = []
+    if writer.z_floor_events:
+        out.append(
+            "%d wall points were raised so no turn sinks into the plastic "
+            "under it - the printed shape differs from the one requested "
+            "(reduce amplitude, wave twist or point-edit height)."
+            % writer.z_floor_events)
+    clamped = writer.layer_height_clamp_events - writer.lh_design_clamps
+    if clamped:
+        out.append(
+            "%d moves had local layer height clamped to [0.25,1.5]x nominal - "
+            "extrusion there does not match the gap (steep non-planar "
+            "geometry)." % clamped)
+    if writer.width_clamp_events:
+        out.append(
+            "%d moves had local line width clamped to [0.5,2.0]x nominal - the "
+            "requested width was not printed there."
+            % writer.width_clamp_events)
+    if _ffd_z_was_capped(body):
+        out.append(
+            "point FFD height offsets were limited to this printer's z-amp "
+            "ceiling.")
+    return out
+
+
+def _shape_min_factor(shape, radius, cage, ovality, t):
+    """Smallest wall radius the shape, cage and ovality leave at height t, as
+    a fraction of the nominal radius (1.0 for a plain circle)."""
+    low = min(shape(2.0 * math.pi * k / 240)
+              * (cage_scale(cage, 2.0 * math.pi * k / 240, t) if cage else 1.0)
+              for k in range(240)) / max(radius, 1e-9)
+    return low * (1.0 - abs(ovality))
+
+
 # ---------------------------------------------------------------------------
 # Issue severity + the control each issue is about.
 #
@@ -1882,6 +1990,17 @@ _ISSUE_RULES = (
     ("exceeds max_z_velocity", _SEVERITY_WARN, "amp-curve"),
     ("exceeds max_z_accel", _SEVERITY_WARN, "amp-curve"),
     ("unsupported extrusion moves", _SEVERITY_WARN, "d-base"),
+    ("G20 (inch units)", _SEVERITY_DANGER, None),
+    ("non-finite value", _SEVERITY_DANGER, None),
+    ("below the bed surface", _SEVERITY_DANGER, None),
+    ("Nozzle temperature", _SEVERITY_DANGER, None),
+    ("Bed temperature", _SEVERITY_DANGER, None),
+    ("arc move(s)", _SEVERITY_WARN, None),
+    ("extrusion cross-section", _SEVERITY_WARN, None),
+    # -- writer findings (_writer_issues) ------------------------------------
+    ("wall points were raised", _SEVERITY_WARN, "amp-curve"),
+    ("local layer height clamped", _SEVERITY_WARN, "amp-curve"),
+    ("local line width clamped", _SEVERITY_WARN, None),
     # -- issues_extra: scope notes, advisories, honesty labels ---------------
     ("GUESS, NOT PRINT-TESTED", _SEVERITY_NOTE, None),
     ("Probe-slope check passed", _SEVERITY_NOTE, None),
@@ -1944,8 +2063,8 @@ def generate_design(body):
     # radius/height: no upper clamp here -- the machine's own footprint/z_max
     # checks below are the real ceiling (CLAUDE.md: no machine limit as a
     # module constant); only positivity is enforced at this boundary.
-    radius = _num(body, "radius", 32.0, None, None, reject_nonpositive=True)
-    height = _num(body, "height", 60.0, None, None, reject_nonpositive=True)
+    radius = _dim(body, "radius", 32.0)
+    height = _dim(body, "height", 60.0)
     layer_height = _num(body, "layer_height", 0.30,
                         LAYER_HEIGHT_MIN, LAYER_HEIGHT_MAX, reject_nonpositive=True)
     line_width = body.get("line_width", None)
@@ -1972,17 +2091,17 @@ def generate_design(body):
     if _flh > 0:
         squish = min(max(_flh / max(layer_height, 1e-6), 0.5), 1.0)
     else:
-        squish = min(max(float(body.get("squish", 0.75)), 0.5), 1.0)
-    spacing_factor = max(0.8, min(float(body.get("first_layer_spacing_factor", 1.25)), 1.5))
+        squish = _num(body, "squish", 0.75, 0.5, 1.0)
+    spacing_factor = _num(body, "first_layer_spacing_factor", 1.25, 0.8, 1.5)
     filament = body.get("filament", None)
     print_speed = _num(body, "print_speed", 40.0,
                        PRINT_SPEED_MIN, PRINT_SPEED_MAX, reject_nonpositive=True)
     star_points, star_depth = _parse_star(body)
 
     # Symmetry-breaking: leaning spine + elliptical cross-section.
-    spine_mm = max(0.0, min(float(body.get("spine_mm", 0.0)), 20.0))
-    spine_deg = float(body.get("spine_deg", 0.0))
-    ovality = max(-0.4, min(float(body.get("ovality", 0.0)), 0.4))
+    spine_mm = _num(body, "spine_mm", 0.0, 0.0, 20.0)
+    spine_deg = _num(body, "spine_deg", 0.0, None, None)
+    ovality = _num(body, "ovality", 0.0, -0.4, 0.4)
     spine_offset = None
     if spine_mm > 0.0:
         _sc = math.cos(math.radians(spine_deg))
@@ -1991,15 +2110,16 @@ def generate_design(body):
 
     # Radial surface texture (probe-safe: displaces radius, never Z).
     pattern = body.get("pattern") or None
-    pattern_amp = max(0.0, min(float(body.get("pattern_amp", 1.0)), 4.0))
+    pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
     pattern_bands = _num(body, "pattern_bands", 6.0,
                          PATTERN_BANDS_MIN, PATTERN_BANDS_MAX)
-    pattern_twist = float(body.get("pattern_twist", 0.0))
-    pattern_phase = float(body.get("pattern_phase", 0.0))
-    pattern_fade_in = max(0.0, min(float(body.get("pattern_fade_in", 0.10)), 0.5))
-    pattern_fade_out = max(0.0, min(float(body.get("pattern_fade_out", 0.0)), 0.5))
+    pattern_twist = _num(body, "pattern_twist", 0.0,
+                         PATTERN_TWIST_MIN, PATTERN_TWIST_MAX)
+    pattern_phase = _num(body, "pattern_phase", 0.0, None, None)
+    pattern_fade_in = _num(body, "pattern_fade_in", 0.10, 0.0, 0.5)
+    pattern_fade_out = _num(body, "pattern_fade_out", 0.0, 0.0, 0.5)
     pattern_alternate = bool(body.get("pattern_alternate", False))
 
     # Radius-based speed compensation: slow the wall down where its local
@@ -2013,10 +2133,10 @@ def generate_design(body):
     # this field to request a print FASTER than it already asked for.
     radius_speed_comp = bool(body.get("radius_speed_comp", False))
 
-    amp_profile = body.get("amp_profile") or [[0, 0.0], [1, 0.0]]
-    radius_profile = body.get("radius_profile") or [[0, 1.0], [1, 1.0]]
+    amp_profile = _curve(body, "amp_profile", [[0, 0.0], [1, 0.0]])
+    radius_profile = _curve(body, "radius_profile", [[0, 1.0], [1, 1.0]])
     radius_profile_smooth = bool(body.get("radius_profile_smooth", False))
-    width_profile = body.get("width_profile") or [[0, 1.0], [1, 1.0]]
+    width_profile = _curve(body, "width_profile", [[0, 1.0], [1, 1.0]])
 
     # Asymmetric control cage: N rows (height) x M cols (azimuth) of radius scale
     # factors. Validate shape, clamp values to [0.5, 1.5], coerce non-numeric to
@@ -2191,7 +2311,7 @@ def generate_design(body):
     shape = _make_shape(shape_name, radius, star_points, star_depth)
 
     loop_spec = _parse_loop_spec(body, profile, radius=radius)
-    overhang_flow_k = max(0.0, min(float(body.get("overhang_flow_k", 0.0)), 1.0))
+    overhang_flow_k = _num(body, "overhang_flow_k", 0.0, 0.0, 1.0)
     fan_overhang_min, fan_overhang_max = _parse_overhang_fan(body)
     fan_off_layers = max(0, min(int(body.get("fan_off_layers", 0) or 0), 50))
 
@@ -2554,6 +2674,7 @@ def generate_design(body):
             planar_fan_speed=planar_fan_speed,
             base_fan_curve=base_fan_curve,
         )
+        zone_notes = zone_notes + report.pop("zone_notes", [])
     elif mesh_hybrid_params is not None:
         # Same scope as the parametric hybrid branch above: Zone Overrides now
         # reach this mesh base's own upper wall (build_profile_spiral), never
@@ -2664,7 +2785,8 @@ def generate_design(body):
     # 0.25 (about 14 deg) is the Trident's 2026-07-05 measurement, not a
     # constant applied to every printer. Distinct from the probe amp ceiling.
     slope_limit = slope_ceiling(profile)
-    wall_radius_at = lambda t: radius * radius_fn(t)
+    wall_radius_at = lambda t: (radius * radius_fn(t)
+                                * _shape_min_factor(shape, radius, cage, ovality, t))
     peak_slope = _peak_wave_slope(amp_fn, z_waves, wall_radius_at)
     issues_extra = []
     if peak_slope > slope_limit + 1e-9:
@@ -2695,6 +2817,11 @@ def generate_design(body):
         issues_extra.append(loop_hybrid_issue)
     for note in zone_notes:
         issues_extra.append("zone override: " + note)
+    issues_extra.extend(_writer_issues(writer, body))
+    if loop_spec is not None and str(body.get("loop_align", "")) == "jitter":
+        issues_extra.append(
+            "loop align 'jitter' is not implemented and was ignored - the rows "
+            "were staggered instead.")
     report_text = _append_extra_issues(report_text, issues_extra)
     stats = {
         "wave_slope": round(peak_slope, 3),
@@ -2767,10 +2894,23 @@ def _mesh_cache_total() -> tuple[int, int]:
     return n, tris
 
 
+def _mesh_triangle_limit() -> int:
+    """Per-upload triangle cap. A deployment may only LOWER it."""
+    env = _env_positive_int("TRIDENT_MAX_MESH_TRIANGLES")
+    return min(MESH_MAX_TRIANGLES, env or MESH_MAX_TRIANGLES)
+
+
+def _mesh_cache_triangle_limit() -> int:
+    """Whole-cache triangle budget. A deployment may only LOWER it."""
+    env = _env_positive_int("TRIDENT_MAX_MESH_CACHE_TRIANGLES")
+    return min(MESH_CACHE_MAX_TOTAL_TRIANGLES,
+               env or MESH_CACHE_MAX_TOTAL_TRIANGLES)
+
+
 def _mesh_cache_over_budget() -> bool:
     """Caller holds the lock."""
     n, tris = _mesh_cache_total()
-    return n > MESH_CACHE_MAX_TOTAL or tris > MESH_CACHE_MAX_TOTAL_TRIANGLES
+    return n > MESH_CACHE_MAX_TOTAL or tris > _mesh_cache_triangle_limit()
 
 
 def _mesh_cache_drop_lru_from(key: str) -> bool:
@@ -2796,11 +2936,10 @@ def _mesh_cache_put(mesh_id, tris, session=None) -> bool:
     1. The owning bucket is trimmed to MESH_CACHE_MAX_PER_SESSION. A visitor's
        fifth upload evicts their OWN oldest, which is the only fair answer and
        is what the old global cap did for everybody at once.
-    2. If a global ceiling is still exceeded, entries are evicted from OTHER
-       buckets, shared-fallback first and then least-recently-used session.
-       Some cross-session eviction is unavoidable once genuinely more sessions
-       are active than the global ceiling holds; what matters is that a single
-       visitor cannot trigger it, because step 1 caps them at four.
+    2. If a global ceiling is still exceeded, the uploader's own older meshes
+       go first. Only once the new mesh is all they hold are entries taken
+       from other buckets, shared-fallback first and then least-recently-used
+       session.
     3. Except: an insert into the shared _MESH_NO_SESSION bucket may ONLY ever
        evict from that same bucket. Otherwise a client that simply omits the
        session header would be handed a tool for evicting other people's
@@ -2825,17 +2964,15 @@ def _mesh_cache_put(mesh_id, tris, session=None) -> bool:
 
         # 2/3. Global ceilings.
         while _mesh_cache_over_budget():
-            if key == _MESH_NO_SESSION:
-                # Shared bucket: only ever eats its own.
-                if len(bucket) <= 1:
-                    del bucket[mesh_id]
-                    if not bucket:
-                        _mesh_cache.pop(key, None)
-                    return False
+            # The uploader pays first: their own oldest, never the new one.
+            if len(bucket) > 1:
                 bucket.popitem(last=False)
                 continue
-            # A session bucket: prefer the shared bucket, then the
-            # least-recently-used other session, and only then its own oldest.
+            if key == _MESH_NO_SESSION:
+                # Shared bucket: only ever eats its own.
+                del bucket[mesh_id]
+                _mesh_cache.pop(key, None)
+                return False
             victim = None
             if _mesh_cache.get(_MESH_NO_SESSION):
                 victim = _MESH_NO_SESSION
@@ -2845,13 +2982,9 @@ def _mesh_cache_put(mesh_id, tris, session=None) -> bool:
                         victim = other
                         break
             if victim is None:
-                if len(bucket) <= 1:
-                    # One mesh, on its own, over the whole-server budget. Can
-                    # only happen if MESH_CACHE_MAX_TOTAL_TRIANGLES is set
-                    # below MESH_MAX_TRIANGLES; keep it rather than cache
-                    # nothing at all.
-                    break
-                victim = key
+                # One mesh, on its own, over the whole-server budget; keep it
+                # rather than cache nothing at all.
+                break
             _mesh_cache_drop_lru_from(victim)
         return True
 
@@ -3079,11 +3212,11 @@ def generate_surface_design(body):
                        PRINT_SPEED_MIN, PRINT_SPEED_MAX, reject_nonpositive=True)
     filament = body.get("filament", None)
 
-    surface_amp = float(body.get("surface_amp", 5.0))
+    surface_amp = _num(body, "surface_amp", 5.0, None, None)
     surface_wavelength = float(body.get("surface_wavelength", 20.0))
-    surface_shells = max(1, min(int(body.get("surface_shells", 1)), 20))
+    surface_shells = _num(body, "surface_shells", 1, 1, 20, kind=int)
     # radius: no upper clamp -- same reasoning as generate_design's radius.
-    radius = _num(body, "radius", 32.0, None, None, reject_nonpositive=True)
+    radius = _dim(body, "radius", 32.0)
     surface_scale = max(0.01, min(float(body.get("surface_scale", 1.0)), 100.0))
 
     profile = _get_profile(body)
@@ -3198,8 +3331,8 @@ def generate_surface_design(body):
     if _flh_s > 0:
         surf_squish = min(max(_flh_s / max(layer_height, 1e-6), 0.5), 1.0)
     else:
-        surf_squish = min(max(float(body.get("squish", 1.0)), 0.5), 1.0)
-    surf_spacing = max(0.8, min(float(body.get("first_layer_spacing_factor", 1.0)), 1.5))
+        surf_squish = _num(body, "squish", 1.0, 0.5, 1.0)
+    surf_spacing = _num(body, "first_layer_spacing_factor", 1.0, 0.8, 1.5)
     surf_first_flow = max(0.5, min(float(body.get("first_layer_flow", 1.0)), 2.0))
 
     writer = GcodeWriter(**writer_kwargs)
@@ -3281,6 +3414,7 @@ def generate_surface_design(body):
             % (profile.probe_dx, profile.probe_dy, profile.probe_clearance,
                profile.probe_radius))
 
+    issues_extra.extend(_writer_issues(writer, {}))
     report_text = _append_extra_issues(report_text, issues_extra)
     stats = {
         "moves": analysis.moves,
@@ -3371,23 +3505,24 @@ def generate_mesh_texture_design(body):
     if _flh > 0:
         squish = min(max(_flh / max(layer_height, 1e-6), 0.5), 1.0)
     else:
-        squish = min(max(float(body.get("squish", 0.75)), 0.5), 1.0)
-    spacing_factor = max(0.8, min(float(body.get("first_layer_spacing_factor", 1.25)), 1.5))
+        squish = _num(body, "squish", 0.75, 0.5, 1.0)
+    spacing_factor = _num(body, "first_layer_spacing_factor", 1.25, 0.8, 1.5)
     filament = body.get("filament", None)
     print_speed = _num(body, "print_speed", 40.0,
                        PRINT_SPEED_MIN, PRINT_SPEED_MAX, reject_nonpositive=True)
 
     # Radial surface texture (probe-safe: displaces radius, never Z).
     pattern = body.get("pattern") or None
-    pattern_amp = max(0.0, min(float(body.get("pattern_amp", 1.0)), 4.0))
+    pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
     pattern_bands = _num(body, "pattern_bands", 6.0,
                          PATTERN_BANDS_MIN, PATTERN_BANDS_MAX)
-    pattern_twist = float(body.get("pattern_twist", 0.0))
-    pattern_phase = float(body.get("pattern_phase", 0.0))
-    pattern_fade_in = max(0.0, min(float(body.get("pattern_fade_in", 0.10)), 0.5))
-    pattern_fade_out = max(0.0, min(float(body.get("pattern_fade_out", 0.0)), 0.5))
+    pattern_twist = _num(body, "pattern_twist", 0.0,
+                         PATTERN_TWIST_MIN, PATTERN_TWIST_MAX)
+    pattern_phase = _num(body, "pattern_phase", 0.0, None, None)
+    pattern_fade_in = _num(body, "pattern_fade_in", 0.10, 0.0, 0.5)
+    pattern_fade_out = _num(body, "pattern_fade_out", 0.0, 0.0, 0.5)
     pattern_alternate = bool(body.get("pattern_alternate", False))
 
     z_waves = _num(body, "z_waves", 5, Z_WAVES_MIN, Z_WAVES_MAX, kind=int)
@@ -3400,9 +3535,9 @@ def generate_mesh_texture_design(body):
     # point AFTER it is computed, so they need no assumption that the
     # underlying contour is star-convex and apply cleanly to a mesh-derived
     # contour stack (see build_profile_spiral).
-    spine_mm = max(0.0, min(float(body.get("spine_mm", 0.0)), 20.0))
-    spine_deg = float(body.get("spine_deg", 0.0))
-    ovality = max(-0.4, min(float(body.get("ovality", 0.0)), 0.4))
+    spine_mm = _num(body, "spine_mm", 0.0, 0.0, 20.0)
+    spine_deg = _num(body, "spine_deg", 0.0, None, None)
+    ovality = _num(body, "ovality", 0.0, -0.4, 0.4)
     spine_offset = None
     if spine_mm > 0.0:
         _sc = math.cos(math.radians(spine_deg))
@@ -3420,11 +3555,11 @@ def generate_mesh_texture_design(body):
     # in scope first.
     profile = _get_profile(body)
 
-    amp_profile = body.get("amp_profile") or [[0, 0.0], [1, 0.0]]
+    amp_profile = _curve(body, "amp_profile", [[0, 0.0], [1, 0.0]])
     amp_fn = _make_interp(amp_profile, 0.0, amp_ceiling(profile))
     # Server-side clamp tighter than the writer's hard [0.5, 2.0] line_width
     # override band -- see generate_design()'s width_fn for the rationale.
-    width_profile = body.get("width_profile") or [[0, 1.0], [1, 1.0]]
+    width_profile = _curve(body, "width_profile", [[0, 1.0], [1, 1.0]])
     width_fn = _make_interp(width_profile, 0.6, 1.8)
 
     tris = entry["tris"]
@@ -3452,20 +3587,44 @@ def generate_mesh_texture_design(body):
     # Absent/0/non-numeric height leaves the mesh exactly as it is, which is
     # the pre-existing behaviour byte-for-byte.
     _z_stretch = None
+    _zmin = min((v[2] for t in tris for v in t), default=0.0)
+    _mesh_h = max((v[2] for t in tris for v in t), default=0.0) - _zmin
+    _final_h = _mesh_h
     if requested_height is not None:
         try:
             _rh = float(requested_height)
         except (TypeError, ValueError):
             _rh = None
         if _rh is not None and math.isfinite(_rh) and _rh > 0.0:
-            _zmin = min(v[2] for t in tris for v in t)
-            _zmax = max(v[2] for t in tris for v in t)
-            _mesh_h = _zmax - _zmin
+            if _rh < SIZE_FLOOR_MM:
+                raise ValueError(
+                    "height must be at least %g mm (or 0 to keep the mesh's "
+                    "own height)" % SIZE_FLOOR_MM)
             if _mesh_h > 1e-9 and abs(_rh - _mesh_h) > 1e-9:
                 _z_stretch = _rh / _mesh_h
-                tris = [tuple((vx, vy, _zmin + (vz - _zmin) * _z_stretch)
-                              for (vx, vy, vz) in t)
-                        for t in tris]
+                _final_h = _rh
+
+    # Refuse an impossible height BEFORE slicing, which costs triangles x
+    # layers in time and memory. A lower bound only: build_profile_spiral's
+    # own top-Z check still runs, and nothing it would accept is refused here.
+    # Deforming point edits can move points down in Z, hence the extra margin.
+    _margin = 2.0 * layer_height + amp_ceiling(profile)
+    if any(x is not None for x in _parse_point_edit_specs(body)[2:]):
+        _margin += FFD_MAX_MM + 12.0 * layer_height
+    if _final_h - _margin > profile.z_max:
+        raise ValueError(
+            "Print height %.1f exceeds Z max %.1f. Reduce height or layer count."
+            % (_final_h, profile.z_max))
+    _n_layers = max(1, int(round(_final_h / layer_height)))
+    if _n_layers * points_per_turn > _EXPORT_MAX_VERTICES:
+        raise ValueError(
+            "design is too large: %d layers x %d points per turn (limit %d "
+            "points). Reduce height, or raise layer height."
+            % (_n_layers, points_per_turn, _EXPORT_MAX_VERTICES))
+    if _z_stretch is not None:
+        tris = [tuple((vx, vy, _zmin + (vz - _zmin) * _z_stretch)
+                      for (vx, vy, vz) in t)
+                for t in tris]
 
     contours = stack_from_mesh(tris, layer_height, points_per_turn)
     heights = [layer_height * (i + 0.5) for i in range(len(contours))]
@@ -3555,7 +3714,7 @@ def generate_mesh_texture_design(body):
     mesh_radius = (max(math.hypot(pt[0], pt[1]) for c in contours for pt in c)
                    if contours else None)
     loop_spec = _parse_loop_spec(body, profile, radius=mesh_radius)
-    overhang_flow_k = max(0.0, min(float(body.get("overhang_flow_k", 0.0)), 1.0))
+    overhang_flow_k = _num(body, "overhang_flow_k", 0.0, 0.0, 1.0)
     fan_overhang_min, fan_overhang_max = _parse_overhang_fan(body)
     fan_off_layers = max(0, min(int(body.get("fan_off_layers", 0) or 0), 50))
 
@@ -3618,8 +3777,13 @@ def generate_mesh_texture_design(body):
     # 3-tuple (x, y, z) after point edits above. Ceiling is this machine's
     # own quality_slope_max (slope_ceiling()), not a constant -- see the
     # generate_design() copy of this check for the full rationale.
-    bottom_radius = (max(math.hypot(pt[0], pt[1]) for pt in contours[0])
+    # The NARROWEST point of the bottom ring, with the cage and ovality the
+    # wall generator applies on top of it.
+    bottom_radius = (min(math.hypot(pt[0], pt[1]) for pt in contours[0])
                       if contours else 1.0)
+    if cage:
+        bottom_radius *= min(v for row in cage for v in row)
+    bottom_radius *= 1.0 - abs(ovality)
     slope_limit = slope_ceiling(profile)
     peak_slope = _peak_wave_slope(amp_fn, z_waves, lambda t: bottom_radius)
     issues_extra = []
@@ -3710,6 +3874,11 @@ def generate_mesh_texture_design(body):
             "a hybrid planar base only applies to the parametric wall (not "
             "Texture the whole model) - ignored for this design.")
 
+    issues_extra.extend(_writer_issues(writer, body))
+    if loop_spec is not None and str(body.get("loop_align", "")) == "jitter":
+        issues_extra.append(
+            "loop align 'jitter' is not implemented and was ignored - the rows "
+            "were staggered instead.")
     report_text = _append_extra_issues(report_text, issues_extra)
     stats = {
         "wave_slope": round(peak_slope, 3),
@@ -3784,15 +3953,16 @@ def _export_contours_mesh_texture(body):
                            POINTS_PER_TURN_MIN, None, kind=int)
 
     pattern = body.get("pattern") or None
-    pattern_amp = max(0.0, min(float(body.get("pattern_amp", 1.0)), 4.0))
+    pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
     pattern_bands = _num(body, "pattern_bands", 6.0,
                          PATTERN_BANDS_MIN, PATTERN_BANDS_MAX)
-    pattern_twist = float(body.get("pattern_twist", 0.0))
-    pattern_phase = float(body.get("pattern_phase", 0.0))
-    pattern_fade_in = max(0.0, min(float(body.get("pattern_fade_in", 0.10)), 0.5))
-    pattern_fade_out = max(0.0, min(float(body.get("pattern_fade_out", 0.0)), 0.5))
+    pattern_twist = _num(body, "pattern_twist", 0.0,
+                         PATTERN_TWIST_MIN, PATTERN_TWIST_MAX)
+    pattern_phase = _num(body, "pattern_phase", 0.0, None, None)
+    pattern_fade_in = _num(body, "pattern_fade_in", 0.10, 0.0, 0.5)
+    pattern_fade_out = _num(body, "pattern_fade_out", 0.0, 0.0, 0.5)
     pattern_alternate = bool(body.get("pattern_alternate", False))
     if pattern in _SITE_TEXTURE_PATTERNS:
         pattern = None
@@ -3856,8 +4026,8 @@ def _export_contours_parametric(body):
     # them -- same "fail fast, before any real work" discipline as the
     # budget check further down, and _parse_zone_overrides divides by
     # layer_height internally so it must never see a non-positive one.
-    radius = _num(body, "radius", 32.0, None, None, reject_nonpositive=True)
-    height = _num(body, "height", 60.0, None, None, reject_nonpositive=True)
+    radius = _dim(body, "radius", 32.0)
+    height = _dim(body, "height", 60.0)
     layer_height = _num(body, "layer_height", 0.30,
                         LAYER_HEIGHT_MIN, LAYER_HEIGHT_MAX, reject_nonpositive=True)
     # Floor only -- see _export_contours_mesh_texture's copy of this same
@@ -3867,7 +4037,7 @@ def _export_contours_parametric(body):
                            POINTS_PER_TURN_MIN, None, kind=int)
     star_points, star_depth = _parse_star(body)
 
-    radius_profile = body.get("radius_profile") or [[0, 1.0], [1, 1.0]]
+    radius_profile = _curve(body, "radius_profile", [[0, 1.0], [1, 1.0]])
     radius_profile_smooth = bool(body.get("radius_profile_smooth", False))
     radius_interp = _make_smooth_interp if radius_profile_smooth else _make_interp
     radius_fn = radius_interp(radius_profile, RADIUS_SCALE_MIN, RADIUS_SCALE_MAX)
@@ -3875,15 +4045,16 @@ def _export_contours_parametric(body):
     cage = _parse_cage(body.get("cage"))
 
     pattern = body.get("pattern") or None
-    pattern_amp = max(0.0, min(float(body.get("pattern_amp", 1.0)), 4.0))
+    pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
     pattern_bands = _num(body, "pattern_bands", 6.0,
                          PATTERN_BANDS_MIN, PATTERN_BANDS_MAX)
-    pattern_twist = float(body.get("pattern_twist", 0.0))
-    pattern_phase = float(body.get("pattern_phase", 0.0))
-    pattern_fade_in = max(0.0, min(float(body.get("pattern_fade_in", 0.10)), 0.5))
-    pattern_fade_out = max(0.0, min(float(body.get("pattern_fade_out", 0.0)), 0.5))
+    pattern_twist = _num(body, "pattern_twist", 0.0,
+                         PATTERN_TWIST_MIN, PATTERN_TWIST_MAX)
+    pattern_phase = _num(body, "pattern_phase", 0.0, None, None)
+    pattern_fade_in = _num(body, "pattern_fade_in", 0.10, 0.0, 0.5)
+    pattern_fade_out = _num(body, "pattern_fade_out", 0.0, 0.0, 0.5)
     pattern_alternate = bool(body.get("pattern_alternate", False))
     if pattern in _SITE_TEXTURE_PATTERNS:
         pattern = None
@@ -3893,9 +4064,9 @@ def _export_contours_parametric(body):
     xy_twist = _num(body, "xy_twist", 0.0, XY_TWIST_MIN, XY_TWIST_MAX)
     # Same clamps generate_design() applies, so the exported solid can never
     # differ from the printed wall just because one path validated harder.
-    spine_mm = max(0.0, min(float(body.get("spine_mm", 0.0)), 20.0))
-    spine_deg = float(body.get("spine_deg", 0.0))
-    ovality = max(-0.4, min(float(body.get("ovality", 0.0)), 0.4))
+    spine_mm = _num(body, "spine_mm", 0.0, 0.0, 20.0)
+    spine_deg = _num(body, "spine_deg", 0.0, None, None)
+    ovality = _num(body, "ovality", 0.0, -0.4, 0.4)
     spine_cos = math.cos(math.radians(spine_deg))
     spine_sin = math.sin(math.radians(spine_deg))
 
@@ -4036,7 +4207,8 @@ def _point_edits_on_contours(body, contours, heights, points_per_turn):
            for i, ring in enumerate(contours) for (x, y) in ring]
     edited = apply_point_edits(
         pts, points_per_turn, mask=mask, protection=protection,
-        ffd=ffd, smooth=smooth, radial_push=radial_push)
+        ffd=ffd, smooth=smooth, radial_push=radial_push,
+        z_limit=_ffd_z_limit(body), closed_rings=True)
     n = points_per_turn
     return [[(p.x, p.y, p.z) for p in edited[i * n:(i + 1) * n]]
             for i in range(len(contours))]
@@ -4054,7 +4226,7 @@ def generate_export_stl(body):
     smooth wall surface is exported (loop fabric replaces the WALL EMISSION,
     not the wall's own outline).
     """
-    mode = str(body.get("mode", "parametric"))
+    mode = _request_mode(body, _EXPORT_MODES)
     if mode == "mesh_texture":
         contours, heights, filename = _export_contours_mesh_texture(body)
     else:
@@ -4113,9 +4285,33 @@ def _issues_json(issues):
     return [{"field": i.field, "message": i.message, "severity": i.severity} for i in issues]
 
 
+def _clean_meta(meta_in):
+    """The only printer metadata that is kept: four display fields, type
+    checked and length capped. It arrives from the browser."""
+    if not isinstance(meta_in, dict):
+        meta_in = {}
+
+    def _text(key, cap):
+        value = meta_in.get(key)
+        return value[:cap] if isinstance(value, str) else None
+
+    warnings = meta_in.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = []
+    return {
+        "source_format": _text("source_format", 40),
+        "source_file": _text("source_file", 200) or "",
+        "imported_at": _text("imported_at", 40) or "",
+        "warnings": [w.strip()[:300] for w in warnings[:100]
+                     if isinstance(w, str) and w.strip()][:50],
+    }
+
+
 def _printer_entry_json(key, profile, custom, meta=None):
     meta = meta or {}
-    warnings = meta.get("warnings") or []
+    warnings = meta.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = []
     # loop_row_max / loop_up_max mirror _parse_loop_spec's cap/cap_row formula
     # exactly, computed here from the same loop_up_ceiling() so the client
     # never re-derives it and the two can never drift apart. Note this is
@@ -4264,6 +4460,12 @@ def _reject_nonfinite_tree(value, path="body"):
     """
     if isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        # float() of this raises OverflowError deep inside a generator.
+        if abs(value) > sys.float_info.max:
+            raise ValueError("%s is not a finite number (integer too large)"
+                             % path)
+        return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(
@@ -4289,6 +4491,32 @@ def _reject_nonfinite_tree(value, path="body"):
     return value
 
 
+def _refuse_body(handler, message, status=400):
+    """Refuse a request whose body length cannot be trusted.
+
+    The unread bytes are discarded AFTER replying (bounded in size and time):
+    closing a socket with data still queued resets it, and on Windows the
+    client then never sees the reply.
+    """
+    handler.close_connection = True
+    handler._send_json({"error": message}, status=status)
+    conn = getattr(handler, "connection", None)
+    if conn is None:
+        return
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        conn.settimeout(0.5)
+        deadline = time.monotonic() + 2.0
+        remaining = JSON_BODY_DRAIN_MAX_BYTES
+        while remaining > 0 and time.monotonic() < deadline:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except OSError:
+        pass
+
+
 def _read_json_body(handler):
     """Read + parse a JSON request body. On malformed JSON or an over-size
     body, sends the 400 itself and returns None -- callers must check for that
@@ -4299,12 +4527,24 @@ def _read_json_body(handler):
     on a 512 MB box and reading an unbounded Content-Length is an
     out-of-memory kill for every concurrent user, not just the sender.
     """
-    try:
-        length = int(handler.headers.get("Content-Length", 0))
-    except (TypeError, ValueError):
-        length = 0
-    if length < 0:
-        length = 0
+    # A body that cannot be measured must never read as "{}": an empty design
+    # request is a whole default vase for the Trident.
+    if handler.headers.get("Transfer-Encoding") is not None:
+        _refuse_body(handler, "Transfer-Encoding is not supported; send "
+                              "Content-Length.")
+        return None
+    header = handler.headers.get("Content-Length")
+    if header is None:
+        _refuse_body(handler, "Content-Length is required.", status=411)
+        return None
+    header = str(header).strip()
+    if not (header.isascii() and header.isdigit() and len(header) < 16):
+        _refuse_body(handler, "Content-Length is not a valid number.")
+        return None
+    length = int(header)
+    if length == 0:
+        _refuse_body(handler, "Request body is empty.")
+        return None
     if length > JSON_BODY_MAX_BYTES:
         # Refused on the header alone -- the oversized body is never held in
         # memory. What happens to the bytes still in the socket is a separate
@@ -4327,7 +4567,10 @@ def _read_json_body(handler):
     # Cap the read itself as well, never just the header: Content-Length is a
     # claim by the client, and this guarantee must not depend on the check
     # above surviving a future edit.
-    raw = handler.rfile.read(min(length, JSON_BODY_MAX_BYTES)) if length else b""
+    raw = handler.rfile.read(min(length, JSON_BODY_MAX_BYTES))
+    if len(raw) < min(length, JSON_BODY_MAX_BYTES):
+        _refuse_body(handler, "Request body is shorter than Content-Length.")
+        return None
     if len(raw) > JSON_BODY_MAX_BYTES:      # belt and braces; see above
         handler.close_connection = True
         handler._send_json(
@@ -4335,10 +4578,14 @@ def _read_json_body(handler):
                       % (JSON_BODY_MAX_BYTES // (1024 * 1024))}, status=400)
         return None
     try:
-        body = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite) if raw else {}
+        body = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite)
         # Second pass: quoted "nan"/"inf" strings and overflowed literals like
         # 1e400 are already plain values by the time parse_constant has run.
         body = _reject_nonfinite_tree(body)
+    except RecursionError:
+        handler._send_json(
+            {"error": "Request body is nested too deeply."}, status=400)
+        return None
     except (ValueError, UnicodeDecodeError) as exc:
         # Name the offending field when we know it -- "body.amp_profile[1][1]
         # is not a finite number" is actionable, "not valid JSON" is not.
@@ -4405,20 +4652,186 @@ def _progress_fraction(progress, floor):
 
 
 # --------------------------------------------------------------------------
+# Static file allowlist. The document root is the repo checkout, so anything
+# not named here (server source, docs, tools/, regression_ref/) must 404.
+# --------------------------------------------------------------------------
+# First URL segment -> (folder it is served from, extensions allowed anywhere
+# beneath it). viewer/ is the app; examples/*.gcode is what
+# viewer/dev_smoke.html fetches. css/, js/ and assets/ belong to the landing
+# page, which is served from landing/ at the site root, so "/landing/..." is
+# deliberately not a URL.
+_LANDING_EXTS = frozenset({".html", ".js", ".css", ".png", ".svg", ".webp", ".jpg"})
+_STATIC_ALLOW = {
+    "viewer": (("viewer",), frozenset({".html", ".js", ".css", ".png", ".svg"})),
+    "examples": (("examples",), frozenset({".gcode"})),
+    "css": (("landing", "css"), _LANDING_EXTS),
+    "js": (("landing", "js"), _LANDING_EXTS),
+    "assets": (("landing", "assets"), _LANDING_EXTS),
+}
+# One URL path segment, after percent-decoding. Starting with a letter, digit
+# or underscore keeps every hidden name (.git, .env) and "."/".." out; the
+# character set leaves no backslash, colon (drive letter, NTFS stream), "%"
+# (double encoding), "~" (8.3 short name) or control character.
+_STATIC_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def _static_target(url_path):
+    """Map a decoded URL path to an allowlisted file, or None.
+
+    "/" is the landing page. A non-canonical path (empty, "." or ".." segment)
+    is refused rather than normalised. The answer is checked again on the
+    resolved filesystem path, so a link or junction inside an allowed
+    directory cannot lead out of it.
+    """
+    if url_path == "/":
+        folder, rel, exts = ("landing",), ["index.html"], _LANDING_EXTS
+    else:
+        lead, _, rest = url_path.partition("/")
+        parts = rest.split("/")
+        if lead or len(parts) < 2 or parts[0] not in _STATIC_ALLOW:
+            return None
+        (folder, exts), rel = _STATIC_ALLOW[parts[0]], parts[1:]
+    for seg in rel:
+        # Windows drops trailing dots, so "name." would open "name".
+        if not _STATIC_SEGMENT.fullmatch(seg) or seg.endswith("."):
+            return None
+    base = os.path.realpath(os.path.join(REPO_ROOT, *folder))
+    real = os.path.realpath(os.path.join(REPO_ROOT, *folder, *rel))
+    if not os.path.normcase(real).startswith(os.path.normcase(base) + os.sep):
+        return None
+    if any(s.startswith(".") for s in real[len(base) + 1:].split(os.sep)):
+        return None
+    if os.path.splitext(real)[1].lower() not in exts:
+        return None
+    return real if os.path.isfile(real) else None
+# Jobs: mode dispatch, the optional concurrency limit, and cancellation.
+# --------------------------------------------------------------------------
+_GENERATE_MODES = ("parametric", "mesh_texture", "surface")
+_EXPORT_MODES = ("parametric", "mesh_texture")
+
+
+def _request_mode(body, allowed):
+    """The request's mode. Absent/null is parametric; an unknown one is an
+    error, never silently some other mode."""
+    mode = body.get("mode")
+    if mode is None:
+        return "parametric"
+    if not isinstance(mode, str) or mode not in allowed:
+        raise ValueError("unsupported mode %.40r (use one of: %s)"
+                         % (mode, ", ".join(allowed)))
+    return mode
+
+
+class _JobCancelled(BaseException):
+    """The client is gone. A BaseException so no "except Exception" between
+    here and the worker can swallow it and hand back partial G-code."""
+
+
+def _raise_cancelled(*_args, **_kwargs):
+    raise _JobCancelled()
+
+
+class _Progress(dict):
+    """The "_progress" side channel, doubling as the cancel switch.
+
+    cancel() makes the next thing the worker does raise: the next toolpath
+    move (GcodeWriter._move) or the next progress publication (which is how
+    analyze_gcode's verify loop is reached).
+    """
+    cancelled = False
+
+    def __setitem__(self, key, value):
+        if self.cancelled:
+            raise _JobCancelled()
+        super().__setitem__(key, value)
+
+    def cancel(self):
+        self.cancelled = True
+        writer = self.get("writer")
+        if writer is not None:
+            writer._move = _raise_cancelled
+
+
+def _generate_outcome(body):
+    """Run one generate request: {"result": ...} or {"error", "status"}."""
+    try:
+        mode = _request_mode(body, _GENERATE_MODES)
+        if mode == "mesh_texture":
+            return {"result": generate_mesh_texture_design(body)}
+        if mode == "surface":
+            return {"result": generate_surface_design(body)}
+        return {"result": generate_design(body)}
+    except KeyError as e:
+        # Unknown filament profile / mesh_id. _keyerror_message, not str(e) --
+        # str() of a KeyError is repr(args[0]).
+        return {"error": _keyerror_message(e), "status": 400}
+    except ValueError as e:
+        # Footprint / height too big, unknown shape, bad numbers.
+        return {"error": str(e), "status": 400}
+    except (TypeError, OverflowError) as e:
+        # Backstop for a wrongly-typed value nested somewhere in the request.
+        return {"error": "Invalid request value: %s" % e, "status": 400}
+    except Exception as e:
+        return {"error": "Generation failed: %s" % e, "status": 500}
+
+
+def _make_job_slots(env=None):
+    n = _env_positive_int("TRIDENT_MAX_CONCURRENT_JOBS", env)
+    return threading.BoundedSemaphore(n) if n else None
+
+
+_JOB_SLOTS = _make_job_slots()
+_BUSY_MESSAGE = ("The server is busy with other requests. Wait a moment and "
+                 "try again.")
+
+
+def _acquire_job_slot():
+    """A release() callable, or None if no slot came free within JOB_WAIT_S."""
+    slots = _JOB_SLOTS
+    if slots is None:
+        return lambda: None
+    if not slots.acquire(timeout=JOB_WAIT_S):
+        return None
+    return slots.release
+
+
+_CONTROL_CHARS = {c: "\\x%02x" % c for c in (*range(32), *range(127, 160))}
+
+
+# --------------------------------------------------------------------------
 # HTTP handler: static files + JSON API.
 # --------------------------------------------------------------------------
 class Handler(SimpleHTTPRequestHandler):
+    # Not every OS's MIME table knows .webp.
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map,
+                      ".webp": "image/webp"}
+    # Applied to the socket by StreamRequestHandler.setup(), so a client that
+    # stops sending cannot hold a thread for ever.
+    timeout = REQUEST_READ_TIMEOUT_S
+
+    def handle_expect_100(self):
+        ok = super().handle_expect_100()
+        self.connection.settimeout(self.timeout)    # the body is still to come
+        return ok
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=REPO_ROOT, **kwargs)
 
     def log_message(self, fmt, *args):
         # Keep console quiet-ish and ASCII-safe.
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        sys.stderr.write("%s - %s\n" % (
+            self.address_string(), (fmt % args).translate(_CONTROL_CHARS)))
 
     def end_headers(self):
         # Static assets change during development: force the browser to
         # revalidate every request instead of heuristically caching JS/CSS.
         self.send_header("Cache-Control", "no-cache")
+        # The request has been read. The read timeout must not apply to the
+        # reply: sendall() treats it as a deadline for the whole body, which
+        # would truncate a large G-code file on a slow link.
+        conn = getattr(self, "connection", None)
+        if conn is not None:
+            conn.settimeout(None)
         super().end_headers()
 
     def _send_json(self, obj, status=200):
@@ -4428,6 +4841,9 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_busy(self):
+        self._send_json({"error": _BUSY_MESSAGE}, status=503)
 
     def _write_ndjson_line(self, obj):
         """Write one NDJSON progress/result line and flush immediately.
@@ -4443,33 +4859,45 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.flush()
 
     def send_head(self):
-        """Static-file hook shared by GET and HEAD. Hidden paths are refused.
+        """Static-file hook shared by GET and HEAD: allowlisted files only.
 
-        The server's document root is the repo checkout, so without this
-        every dot-directory in it is downloadable: /.git/config, /.git/HEAD
-        and the whole object store. On loopback that is merely untidy, but
-        TRIDENT_BIND turns the same handler into a public one, and a deploy
-        that hands out its own git history to anyone who asks is not a
-        deploy anyone should make. Blocking the whole class of hidden names
-        (rather than /.git specifically) also covers .env and friends if they
-        ever land in the tree.
+        SimpleHTTPRequestHandler would serve the whole checkout, including
+        directory listings and, once TRIDENT_BIND makes this public, the
+        server source and /.git. Everything not allowed by _static_target()
+        is a plain 404.
         """
-        path = urlparse(self.path).path
-        if any(seg.startswith(".") for seg in path.split("/") if seg):
+        raw, sep, query = self.path.partition("?")
+        try:
+            path = unquote(raw.partition("#")[0], errors="strict")
+        except UnicodeDecodeError:
+            path = ""
+        if path == "/viewer":
+            return self._redirect(301, "/viewer/" + sep + query)
+        if path == "/viewer/":
+            path = "/viewer/index.html"
+        target = _static_target(path)
+        if target is None:
+            # No landing page: "/" still opens the app.
+            if path == "/":
+                return self._redirect(302, "/viewer/index.html")
             self.send_error(404, "Not Found")
             return None
+        self._target = target
         return super().send_head()
+
+    def translate_path(self, path):
+        # Open exactly the file send_head() approved; never re-derive it.
+        return self._target
+
+    def _redirect(self, status, location):
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return None
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        # A bare URL should open the app, not a directory listing of the
-        # source tree. Matters once this is hosted: "/" is what a visitor
-        # gets handed, and a file index is not an application.
-        if path == "/":
-            self.send_response(302)
-            self.send_header("Location", "/viewer/index.html")
-            self.end_headers()
-            return
         if path == "/api/printers":
             custom = printer_store.session_list(_session_id(self))
             printers = []
@@ -4507,7 +4935,7 @@ class Handler(SimpleHTTPRequestHandler):
                 path_found = orca_binary_path()
             except Exception:
                 path_found = None
-            self._send_json({"available": path_found is not None, "path": path_found})
+            self._send_json({"available": path_found is not None})
             return
         return super().do_GET()
 
@@ -4540,13 +4968,29 @@ class Handler(SimpleHTTPRequestHandler):
                           "re-upload the STL"}, status=404)
             return
 
+        (_lo, _hi) = mesh_bounds(entry["tris"])
+        if (_hi[2] - _lo[2]) / layer_height > MESH_PROFILE_MAX_LAYERS:
+            self._send_json(
+                {"error": "mesh is too tall to preview (over %d layers) - "
+                          "raise the layer height or shrink the mesh"
+                          % MESH_PROFILE_MAX_LAYERS}, status=400)
+            return
+
+        release = _acquire_job_slot()
+        if release is None:
+            self._send_busy()
+            return
+        error = status = None
         try:
             contours = stack_from_mesh(entry["tris"], layer_height, 96)
         except ValueError as e:
-            self._send_json({"error": str(e)}, status=400)
-            return
+            error, status = str(e), 400
         except Exception as e:
-            self._send_json({"error": "Slicing failed: %s" % e}, status=500)
+            error, status = "Slicing failed: %s" % e, 500
+        finally:
+            release()
+        if error is not None:
+            self._send_json({"error": error}, status=status)
             return
 
         downsampled = [
@@ -4577,6 +5021,16 @@ class Handler(SimpleHTTPRequestHandler):
         data = self.rfile.read(length)
         filename = self.headers.get("X-Filename", "upload.stl")
 
+        # A binary STL states its triangle count at byte 80: refuse an
+        # oversized one before building a Python object per triangle.
+        limit = _mesh_triangle_limit()
+        too_many = {"error": "Mesh has too many triangles (max %d)." % limit}
+        if len(data) >= 84:
+            count = int.from_bytes(data[80:84], "little")
+            if count > limit and len(data) >= 84 + count * 50:
+                self._send_json(too_many, status=400)
+                return
+
         fd, tmp_path = tempfile.mkstemp(suffix=".stl")
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -4591,10 +5045,8 @@ class Handler(SimpleHTTPRequestHandler):
             except OSError:
                 pass
 
-        if len(tris) > MESH_MAX_TRIANGLES:
-            self._send_json(
-                {"error": "Mesh has too many triangles (max %d)." % MESH_MAX_TRIANGLES},
-                status=400)
+        if len(tris) > limit:
+            self._send_json(too_many, status=400)
             return
         if not tris:
             self._send_json({"error": "STL contained no triangles."}, status=400)
@@ -4797,21 +5249,16 @@ class Handler(SimpleHTTPRequestHandler):
         else:
             key = printer_store.session_make_key(sid, vr.profile.name)
 
-        meta_in = body.get("meta") if isinstance(body.get("meta"), dict) else {}
         import datetime as _dt
-        meta = dict(meta_in)
-        meta["source_format"] = meta_in.get("source_format")
-        meta["source_file"] = meta_in.get("source_file", "")
-        meta["imported_at"] = meta_in.get("imported_at") or _dt.datetime.now(_dt.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ")
+        meta = _clean_meta(body.get("meta"))
+        meta["imported_at"] = meta["imported_at"] or _dt.datetime.now(
+            _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # Re-validating an already-complete profile legitimately produces almost
         # no warnings: "not found in config, using a conservative default" and
         # "clamped from 99999" can only be said at IMPORT time, and by now those
         # fields are all present and in range. Those are exactly the caveats
         # worth remembering, so the import-time list is carried in meta and
-        # merged here. It is display-only text, but it still arrives from the
-        # browser, so it is bounded before being written to disk.
-        import_warnings = meta_in.get("warnings")
+        # merged here.
         merged: list[str] = []
         seen: set = set()
 
@@ -4822,10 +5269,8 @@ class Handler(SimpleHTTPRequestHandler):
                 seen.add(msg)
                 merged.append(msg)
 
-        if isinstance(import_warnings, list):
-            for w in import_warnings[:100]:
-                if isinstance(w, str) and w.strip():
-                    _add(w.strip()[:300])
+        for w in meta["warnings"]:
+            _add(w)
         for i in vr.issues:
             if i.severity == "warn":
                 _add(i.message)
@@ -4889,7 +5334,7 @@ class Handler(SimpleHTTPRequestHandler):
                 reason = "; ".join(i.message for i in vr.issues if i.severity == "error")
                 rejected.append({"key": key, "reason": reason or "failed validation"})
                 continue
-            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            meta = _clean_meta(item.get("meta"))
             # The stored key is preserved so a saved design that references
             # it still resolves; if it is unusable, mint a fresh one rather
             # than dropping the printer. "Unusable" must include the wrong
@@ -4970,29 +5415,20 @@ class Handler(SimpleHTTPRequestHandler):
         if isinstance(body, dict):
             body["_session"] = _session_id(self)
 
-        mode = str(body.get("mode", "parametric"))
-        try:
-            if mode == "mesh_texture":
-                result = generate_mesh_texture_design(body)
-            elif mode == "surface":
-                result = generate_surface_design(body)
-            else:
-                result = generate_design(body)
-        except KeyError as e:
-            # Unknown filament profile / mesh_id. _keyerror_message, not
-            # str(e) -- str() of a KeyError is repr(args[0]), which quotes
-            # and escapes an already-plain message.
-            self._send_json({"error": _keyerror_message(e)}, status=400)
-            return
-        except ValueError as e:
-            # Footprint / height too big, unknown shape, bad numbers.
-            self._send_json({"error": str(e)}, status=400)
-            return
-        except Exception as e:
-            self._send_json({"error": "Generation failed: %s" % e}, status=500)
-            return
+        body.pop("_progress", None)     # server-owned; only the stream sets it
 
-        self._send_json(result)
+        release = _acquire_job_slot()
+        if release is None:
+            self._send_busy()
+            return
+        try:
+            outcome = _generate_outcome(body)
+        finally:
+            release()
+        if "error" in outcome:
+            self._send_json({"error": outcome["error"]}, status=outcome["status"])
+            return
+        self._send_json(outcome["result"])
 
     def _handle_generate_stream(self):
         """POST /api/generate_stream -- NDJSON progress, then a final result.
@@ -5022,40 +5458,42 @@ class Handler(SimpleHTTPRequestHandler):
             # its own dict and have this code publish a live GcodeWriter
             # reference into something it controls.
             body["_session"] = _session_id(self)
-            body["_progress"] = {}
+            body["_progress"] = _Progress()
 
-        mode = str(body.get("mode", "parametric"))
-        progress = body.get("_progress") if isinstance(body, dict) else None
+        progress = body.get("_progress")
 
         outcome = {}
 
+        release = _acquire_job_slot()
+        if release is None:
+            self._send_busy()
+            return
+
         def _worker():
+            # The worker owns the slot: it is what uses the CPU, and it can
+            # outlive the connection.
             try:
-                if mode == "mesh_texture":
-                    outcome["result"] = generate_mesh_texture_design(body)
-                elif mode == "surface":
-                    outcome["result"] = generate_surface_design(body)
-                else:
-                    outcome["result"] = generate_design(body)
-            except KeyError as e:
-                # Unknown filament profile / mesh_id -- same mapping (and the
-                # same _keyerror_message, not str(e)) as /api/generate.
-                outcome["error"] = _keyerror_message(e)
-                outcome["status"] = 400
-            except ValueError as e:
-                outcome["error"] = str(e)
-                outcome["status"] = 400
-            except Exception as e:
-                outcome["error"] = "Generation failed: %s" % e
-                outcome["status"] = 500
+                outcome.update(_generate_outcome(body))
+            except _JobCancelled:
+                pass                    # nobody to answer; no partial result
+            finally:
+                release()
 
         worker = threading.Thread(target=_worker, name="generate_stream", daemon=True)
-        worker.start()
+        try:
+            worker.start()
+        except Exception:
+            release()
+            raise
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+        except OSError:
+            progress.cancel()
+            return
 
         last_frac = 0.0
         last_emit = 0.0
@@ -5081,10 +5519,9 @@ class Handler(SimpleHTTPRequestHandler):
                 self._write_ndjson_line(
                     {"type": "progress", "stage": stage, "frac": round(frac, 4)})
             except (BrokenPipeError, ConnectionAbortedError, OSError):
-                # Client went away. The worker cannot be safely interrupted
-                # mid-write, so let it run to completion in the background;
-                # just stop trying to talk to a socket that no longer exists.
+                # Client went away: stop the job and stop writing.
                 client_gone = True
+                progress.cancel()
 
         worker.join()
         if client_gone:
@@ -5115,18 +5552,25 @@ class Handler(SimpleHTTPRequestHandler):
         if isinstance(body, dict):
             body["_session"] = _session_id(self)
 
+        release = _acquire_job_slot()
+        if release is None:
+            self._send_busy()
+            return
+        error = status = None
         try:
             data, filename = generate_export_stl(body)
         except KeyError as e:
-            self._send_json({"error": _keyerror_message(e)}, status=400)
-            return
-        except (ValueError, TypeError) as e:
-            # TypeError covers a malformed body (e.g. "radius": null reaching
-            # float()) -- that is a bad request, not a server fault.
-            self._send_json({"error": str(e)}, status=400)
-            return
+            error, status = _keyerror_message(e), 400
+        except (ValueError, TypeError, OverflowError) as e:
+            # TypeError covers a malformed body (e.g. a nested list where a
+            # number belongs) -- a bad request, not a server fault.
+            error, status = str(e), 400
         except Exception as e:
-            self._send_json({"error": "STL export failed: %s" % e}, status=500)
+            error, status = "STL export failed: %s" % e, 500
+        finally:
+            release()
+        if error is not None:
+            self._send_json({"error": error}, status=status)
             return
 
         self.send_response(200)
@@ -5138,6 +5582,11 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 class _Server(ThreadingHTTPServer):
+    # The default listen backlog is 5. While generates keep the accept loop
+    # waiting for the CPU, one page load overflows it and the browser gets
+    # "connection refused" for its scripts.
+    request_queue_size = 128
+
     # SO_REUSEADDR lets a second process silently bind a port that is still
     # LISTENing on Windows (unlike POSIX, where it only helps rebind a
     # socket stuck in TIME_WAIT) -- so a stale `python serve.py` left running

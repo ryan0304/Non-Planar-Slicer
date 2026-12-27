@@ -18,8 +18,15 @@ against wall-clock or memory, so they stay deterministic.
 """
 from __future__ import annotations
 
+import http.client
+import os
+import socket
+import threading
+import time
 import io
 import json
+import math
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +34,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import serve
+from trident_gcode.blobs import LoopSpec
+from trident_gcode.gcode import GcodeWriter
+from trident_gcode.generators.loop_fabric import build_loop_fabric
+from trident_gcode.paths import circle
+from trident_gcode.profile import PrinterProfile, PRINTER_PROFILES
+from trident_gcode import printer_store
 
 _FAILURES: list[str] = []
 
@@ -182,9 +195,9 @@ def test_lying_content_length_cannot_exhaust_memory():
     check(h.rfile.tell() == 0,
           "lying length: a negative Content-Length reads nothing, it does NOT "
           "become read(-1) == read-until-EOF", h.rfile.tell())
-    check(got == {},
-          "lying length: a negative Content-Length is treated as an empty "
-          "body", got)
+    check(got is None and h.status == 400,
+          "lying length: a negative Content-Length is refused -- it used to "
+          "read as {} and generate the default Trident vase", (got, h.status))
 
     # 3. Header under the cap, stream much longer (the classic desync probe).
     #    Only the declared bytes may be consumed.
@@ -421,7 +434,505 @@ def test_lookup_sites_all_go_through_the_helper():
               f"contract: {name} injects the server-owned _session")
 
 
+# ---------------------------------------------------------------------------
+# Writer and loop-fabric limits, and the server notes about them.
+# ---------------------------------------------------------------------------
+def _fabric(profile=None, wipe=False, **kw):
+    writer = GcodeWriter(profile=profile or PrinterProfile(),
+                         wipe_enabled=wipe, wipe_distance=2.0)
+    spec_kw = {k: kw.pop(k) for k in list(kw) if k in LoopSpec.__dataclass_fields__}
+    spec = LoopSpec(**dict(dict(loops_per_turn=24, row_mm=0.65, up_mm=0.95), **spec_kw))
+    report = build_loop_fabric(writer, shape=circle(25.0), height=8.0, spec=spec, **kw)
+    return report, writer.text()
+
+
+def test_loop_clamps_apply_without_a_probe():
+    ender = PRINTER_PROFILES["creality_ender3"]          # no probe, z_amp_max 1.0
+    r, _ = _fabric(ender, wave_amp=3.0, waves=4)
+    check(r["wave_amp_effective"] * 2 + r["loop_mm_effective"] <= 1.0 + 0.01,
+          "dip: the wave is held to z_amp_max on a probe-less printer", str(r))
+    r, _ = _fabric(ender, stitch_mode="spike", up_mm=5.0, wave_amp=3.0, waves=4)
+    check(r["loop_mm_effective"] - r["row_mm_effective"]
+          + 2 * r["wave_amp_effective"] <= 1.0 + 0.02,
+          "spike: stitch plus wave held to z_amp_max on a probe-less printer", str(r))
+    r, _ = _fabric(ender)
+    check(not r["z_amp_clamped"], "an in-range fabric is not clamped")
+
+
+def test_resumed_fabric_starts_at_the_seam_angle():
+    for theta in (0.0, math.pi / 2, math.pi):
+        writer = GcodeWriter(profile=PrinterProfile())
+        writer.header()
+        writer.travel(117.5, 150.0, 11.0)
+        build_loop_fabric(writer, circle(25.0), 4.0,
+                          LoopSpec(loops_per_turn=24, row_mm=0.65, up_mm=0.95),
+                          resume=True, base_z=10.0, seam_theta=theta,
+                          fan_already_on=True)
+        before = writer.text().split("; loop fabric (")[0]
+        x, y = [float(v) for v in re.findall(r"^G1 X(\S+) Y(\S+) Z", before, re.M)[-1]]
+        cx, cy = PrinterProfile().bed_center
+        check(math.hypot(x - cx - 25 * math.cos(theta), y - cy - 25 * math.sin(theta)) < 1e-3,
+              "resumed fabric travels to the seam angle %.2f" % theta, "%s %s" % (x, y))
+
+
+def test_crown_retract_stays_in_place_with_wipe():
+    _r, text = _fabric(wipe=True, stitch_mode="spike", tip_retract_mm=0.5)
+    fabric = text.split("; loop fabric (")[1].split("; closing rim")[0]
+    check("; wipe" not in fabric, "no wipe move at a stitch crown")
+    check("; wipe" in text, "the ordinary end-of-print retract still wipes")
+
+
+def test_volumetric_cap_includes_flow_multiplier():
+    def feed(flow):
+        w = GcodeWriter(profile=PrinterProfile(), max_volumetric_speed=5.0,
+                        flow_multiplier=flow, print_speed=100.0)
+        w.travel(50.0, 50.0, 0.3)
+        w.extrude_to(60.0, 50.0, 0.3)
+        return int(re.findall(r"E\S+ F(\d+)", w.text())[0])
+    check(feed(1.5) <= feed(1.0) / 1.5 + 1, "flow 1.5 slows to stay under the melt limit",
+          "%d vs %d" % (feed(1.5), feed(1.0)))
+    check(feed(0.8) == feed(1.0), "flow below 1 never speeds a move up")
+
+
+def test_end_lift_is_bounded():
+    prof = PRINTER_PROFILES["bambu_a1"]
+    def end(z):
+        w = GcodeWriter(profile=prof)
+        w.travel(100.0, 100.0, z)
+        w.footer()
+        return w.text().split("G91", 1)[1]
+    near = re.search(r"G1 Z(\S+) F", end(prof.z_max - 3.0))[1]
+    check(abs(float(near) - 3.0) < 1e-4, "end lift cut to the headroom under z_max", near)
+    check(float(re.search(r"G1 Z(\S+) F", end(prof.z_max))[1]) == 0.0,
+          "at z_max the lift is zero, never downward")
+    check("G1 Z10 F" in end(50.0), "an ordinary print keeps the profile's end code")
+
+
+def test_writer_findings_reach_the_report():
+    w = GcodeWriter(profile=PrinterProfile())
+    check(serve._writer_issues(w, {}) == [], "clean print: no writer findings")
+    w.travel(50.0, 50.0, 0.3)
+    w.extrude_to(60.0, 50.0, 0.3, layer_height_override=3.0, line_width_override=9.0)
+    w.z_floor_events = 2
+    found = serve._writer_issues(w, {})
+    for needle in ("wall points were raised", "local layer height clamped",
+                   "local line width clamped"):
+        hit = [m for m in found if needle in m]
+        check(bool(hit) and serve._classify_issue(hit[0], False)[0] == "warn",
+              "writer finding reported as a warning: " + needle, str(found))
+
+
+def test_server_notes_and_ffd_cap():
+    base = dict(radius=30, height=6, amp_profile=[[0, 0.5], [1, 0.5]], base_layers=2)
+    res = serve.generate_design(dict(base))
+    check("wall points were raised" in res["report"],
+          "floored design says so in the visible report")
+    plain = serve.generate_design(dict(radius=30, height=6))
+    check("wall points were raised" not in plain["report"], "plain design has no such note")
+
+    loop = dict(radius=30, height=6, pattern="loops", loop_per_turn=24)
+    res = serve.generate_design(dict(loop, loop_align="jitter"))
+    check("jitter' is not implemented" in res["report"], "jitter is reported as ignored")
+    res = serve.generate_design(dict(loop, loop_align="stagger"))
+    check("jitter" not in res["report"], "no jitter note otherwise")
+
+    cage = [[[1.0, 0.0, 3.0] for _ in range(4)] for _ in range(2)]
+    body = {"point_ffd": {"cage": cage, "strength": 2.0}}
+    ffd = serve._parse_point_edit_specs(body)[2]
+    cell = ffd.cage[0][0]
+    check(abs(cell[2] * ffd.strength - 0.95) < 1e-9 and cell[0] == 1.0,
+          "parse time caps |dz*strength| at z_amp_max and leaves dx/dy", str(cell))
+    check(serve._ffd_z_was_capped(body) and not serve._ffd_z_was_capped({}),
+          "the cap is reported only when it bites")
+
+
+def test_slope_check_uses_the_narrowest_shape_radius():
+    check(serve._shape_min_factor(circle(30.0), 30.0, None, 0.0, 0.5) == 1.0,
+          "a circle has no narrowing")
+    d = dict(radius=30, height=6, z_waves=4, amp_profile=[[0, 0.0], [0.3, 0.9], [1, 0.9]])
+    res = serve.generate_design(dict(d, shape="circle"))
+    check(not any("Peak wave slope" in i for i in res["issues"]),
+          "circle at this amplitude passes")
+    res = serve.generate_design(dict(d, shape="star", star_depth=0.6))
+    check(any("Peak wave slope" in i for i in res["issues"]),
+          "deep star: the valley radius trips the slope check", str(res["issues"]))
+# Unmeasurable bodies, meta, hosting limits, job slots, timeouts, cancel.
+# ---------------------------------------------------------------------------
+def _serve_on_a_port():
+    class Quiet(serve.Handler):
+        def log_message(self, *a):
+            pass
+    httpd = serve._Server(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def _raw(port, data, wait=30, half_close=True):
+    s = socket.create_connection(("127.0.0.1", port), wait)
+    s.sendall(data)
+    if half_close:
+        s.shutdown(socket.SHUT_WR)
+    out = b""
+    try:
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+    except OSError:
+        pass
+    s.close()
+    return out
+
+
+def _request(port, method, path, body=None, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    c.request(method, path, body, headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data
+
+
+def _post(path, head, body=b""):
+    return (b"POST " + path + b" HTTP/1.0\r\n" + head + b"\r\n" + body)
+
+
+def test_unmeasurable_bodies_never_generate():
+    calls = []
+    saved = serve.generate_design
+    serve.generate_design = lambda body: calls.append(body) or {"gcode": "x"}
+    httpd = _serve_on_a_port()
+    port = httpd.server_address[1]
+    try:
+        design = b'{"printer":"bambu_a1","radius":20}'
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(design), design)
+        cases = [
+            ("unparseable", b"Content-Length: abc\r\n", design, b"400"),
+            ("missing", b"", design, b"411"),
+            ("negative", b"Content-Length: -5\r\n", design, b"400"),
+            ("chunked", b"Transfer-Encoding: chunked\r\n", chunked, b"400"),
+            ("empty", b"Content-Length: 0\r\n", b"", b"400"),
+            ("truncated", b"Content-Length: 500\r\n", b"", b"400"),
+        ]
+        for path in (b"/api/generate", b"/api/generate_stream",
+                     b"/api/export_stl"):
+            for name, head, body, code in cases:
+                out = _raw(port, _post(path, head, body))
+                check(out.split(b" ")[1:2] == [code] and b'"error"' in out,
+                      "body: %s length on %s -> %s with a readable error"
+                      % (name, path.decode(), code.decode()), out[:120])
+        check(not calls, "body: none of those reached the generator", calls)
+        out = _raw(port, _post(b"/api/generate", b"Content-Length: 2\r\n",
+                               b"{}"))
+        check(b" 200 " in out and len(calls) == 1,
+              "body: an explicit {} still works", out[:120])
+        deep = b"[" * 100000
+        out = _raw(port, _post(b"/api/generate",
+                               b"Content-Length: %d\r\n" % len(deep), deep))
+        check(out.split(b" ")[1:2] == [b"400"],
+              "body: deeply nested JSON -> 400, not a dropped connection",
+              out[:120])
+        big = b'{"radius":1' + b"0" * 400 + b"}"
+        out = _raw(port, _post(b"/api/generate",
+                               b"Content-Length: %d\r\n" % len(big), big))
+        check(out.split(b" ")[1:2] == [b"400"],
+              "body: an integer beyond float range -> 400", out[:120])
+        forged = b'{"_progress": 5}'
+        out = _raw(port, _post(b"/api/generate",
+                               b"Content-Length: %d\r\n" % len(forged), forged))
+        check("_progress" not in calls[-1],
+              "body: a client _progress is dropped", calls[-1])
+        st, data = _request(port, "GET", "/api/orca_status")
+        check(st == 200 and set(json.loads(data)) == {"available"},
+              "orca_status does not publish the server's install path", data)
+    finally:
+        serve.generate_design = saved
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_log_lines_have_no_control_characters():
+    h = serve.Handler.__new__(serve.Handler)
+    h.client_address = ("127.0.0.1", 1)
+    buf, saved = io.StringIO(), sys.stderr
+    sys.stderr = buf
+    try:
+        h.log_message("%s", "GET /\x1b[31mFORGED\r\nfake line")
+    finally:
+        sys.stderr = saved
+    out = buf.getvalue()
+    check("\x1b" not in out and "\r" not in out and out.count("\n") == 1
+          and "FORGED" in out, "log: control characters are escaped", repr(out))
+
+
+def test_printer_meta_is_filtered():
+    junk = {"warnings": 5, "junk": [[]] * 1000, "source_file": "x" * 5000,
+            "source_format": {"a": 1}, "imported_at": "2026-01-01"}
+    m = serve._clean_meta(junk)
+    check(set(m) == {"source_format", "source_file", "imported_at",
+                     "warnings"}, "meta: only the four known keys are kept", m)
+    check(m["warnings"] == [] and m["source_format"] is None
+          and len(m["source_file"]) == 200, "meta: type checked and capped", m)
+    good = serve._clean_meta({"source_format": "klipper", "warnings": ["a"],
+                              "source_file": "p.cfg", "imported_at": "t"})
+    check(good == {"source_format": "klipper", "warnings": ["a"],
+                   "source_file": "p.cfg", "imported_at": "t"},
+          "meta: a normal block passes through unchanged", good)
+
+    httpd = _serve_on_a_port()
+    port = httpd.server_address[1]
+    try:
+        hdr = {"X-Trident-Session": "metametameta1"}
+        profile = json.loads(_request(
+            port, "GET", "/api/printer?key=trident")[1])["profile"]
+        items = [{"key": "custom_m", "profile": profile, "meta": junk}]
+        st, data = _request(port, "POST", "/api/printer/session",
+                            json.dumps({"printers": items}), hdr)
+        st2, data2 = _request(port, "GET", "/api/printers", headers=hdr)
+        check(st == 200 and st2 == 200 and b"custom_m" in data2,
+              "meta: bad warnings do not break later GET /api/printers",
+              (st, data[:200], st2))
+        kept = printer_store.session_list("metametameta1")["custom_m"]["meta"]
+        check("junk" not in kept, "meta: session replay stores no junk", kept)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        printer_store._reset_sessions()
+
+
+def test_uploader_evicts_their_own_meshes_first():
+    _reset_cache()
+    saved = serve.MESH_CACHE_MAX_TOTAL_TRIANGLES
+    serve.MESH_CACHE_MAX_TOTAL_TRIANGLES = 1000
+    try:
+        serve._mesh_cache_put("v", _TRI * 100, SESSION_B)
+        for i in range(3):
+            serve._mesh_cache_put("a%d" % i, _TRI * 400, SESSION_A)
+        check(serve._mesh_cache_get(SESSION_B, "v") is not None
+              and _ids_for(SESSION_A) == ["a1", "a2"],
+              "evict: the uploader's own oldest goes before anyone else's",
+              _ids_for(SESSION_A))
+        serve._mesh_cache_put("a3", _TRI * 950, SESSION_A)
+        check(serve._mesh_cache_get(SESSION_B, "v") is None
+              and _ids_for(SESSION_A) == ["a3"],
+              "evict: others are still evicted once the uploader has nothing "
+              "left to give up", _ids_for(SESSION_A))
+    finally:
+        serve.MESH_CACHE_MAX_TOTAL_TRIANGLES = saved
+        _reset_cache()
+
+
+def test_hosting_limits():
+    saved = {k: os.environ.pop(k, None) for k in (
+        "TRIDENT_MAX_MESH_TRIANGLES", "TRIDENT_MAX_MESH_CACHE_TRIANGLES")}
+    try:
+        check(serve._mesh_triangle_limit() == serve.MESH_MAX_TRIANGLES
+              and serve._mesh_cache_triangle_limit()
+              == serve.MESH_CACHE_MAX_TOTAL_TRIANGLES,
+              "env: unset keeps the built-in limits")
+        os.environ["TRIDENT_MAX_MESH_TRIANGLES"] = "999999999"
+        check(serve._mesh_triangle_limit() == serve.MESH_MAX_TRIANGLES,
+              "env: can never widen a built-in limit")
+        os.environ["TRIDENT_MAX_MESH_TRIANGLES"] = "10"
+        parsed = []
+        real = serve.load_stl
+        serve.load_stl = lambda path: parsed.append(path) or []
+        httpd = _serve_on_a_port()
+        try:
+            port = httpd.server_address[1]
+            over = b"\0" * 80 + (11).to_bytes(4, "little") + b"\0" * 550
+            st, data = _request(port, "POST", "/api/upload_mesh", over)
+            check(st == 400 and b"too many triangles" in data and not parsed,
+                  "stl: an over-limit binary header is refused before parsing",
+                  (st, data, parsed))
+            ok = b"\0" * 80 + (10).to_bytes(4, "little") + b"\0" * 500
+            _request(port, "POST", "/api/upload_mesh", ok)
+            check(len(parsed) == 1, "stl: one at the limit is parsed", parsed)
+        finally:
+            serve.load_stl = real
+            httpd.shutdown()
+            httpd.server_close()
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
+def test_job_slots():
+    check(serve._make_job_slots({}) is None, "slots: unset means unlimited")
+    saved = (serve._JOB_SLOTS, serve.JOB_WAIT_S, serve.generate_design,
+             serve.generate_export_stl)
+    serve._JOB_SLOTS = serve._make_job_slots(
+        {"TRIDENT_MAX_CONCURRENT_JOBS": "1"})
+    serve.JOB_WAIT_S = 0.1
+    calls = []
+    serve.generate_design = lambda body: calls.append(1) or {"gcode": "x"}
+    serve.generate_export_stl = lambda body: (b"x", "x.stl")
+    httpd = _serve_on_a_port()
+    port = httpd.server_address[1]
+    try:
+        paths = ("/api/generate", "/api/generate_stream", "/api/export_stl")
+        serve._JOB_SLOTS.acquire()
+        try:
+            for path in paths:
+                st, data = _request(port, "POST", path, "{}")
+                check(st == 503 and b"busy" in data,
+                      "slots: full -> 503 with a message on " + path,
+                      (st, data))
+            check(not calls, "slots: a refused job does no work", calls)
+        finally:
+            serve._JOB_SLOTS.release()
+
+        def boom(body):
+            raise RuntimeError("boom")
+        serve.generate_design = boom
+        serve.generate_export_stl = boom
+        for path in paths * 2:
+            st, data = _request(port, "POST", path, "{}")
+            check(st != 503, "slots: released after an exception on " + path,
+                  (st, data))
+    finally:
+        (serve._JOB_SLOTS, serve.JOB_WAIT_S, serve.generate_design,
+         serve.generate_export_stl) = saved
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_read_timeout_does_not_cut_off_slow_work():
+    saved = (serve.Handler.timeout, serve.generate_design)
+    check(saved[0] == serve.REQUEST_READ_TIMEOUT_S == 30.0,
+          "timeout: request reads time out", saved[0])
+
+    def slow(body):
+        time.sleep(1.5)
+        return {"gcode": "y" * 4_000_000}
+    serve.Handler.timeout = 0.5
+    serve.generate_design = slow
+    httpd = _serve_on_a_port()
+    port = httpd.server_address[1]
+    try:
+        t0 = time.time()
+        out = _raw(port, _post(b"/api/generate", b"Content-Length: 500\r\n",
+                               b'{"a"'), wait=10, half_close=False)
+        check(time.time() - t0 < 5 and b" 200 " not in out,
+              "timeout: a stalled body is dropped", out[:80])
+        for path in ("/api/generate", "/api/generate_stream"):
+            s = socket.create_connection(("127.0.0.1", port), 30)
+            s.sendall(b"POST " + path.encode()
+                      + b" HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}")
+            time.sleep(3.0)         # a reader slower than the read timeout
+            got = 0
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+            s.close()
+            check(got > 4_000_000,
+                  "timeout: slow generation and a slow reader still get the "
+                  "whole file on " + path, got)
+    finally:
+        serve.Handler.timeout, serve.generate_design = saved
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_disconnect_cancels_generation():
+    saved = (serve.generate_design, serve._JOB_SLOTS)
+    serve._JOB_SLOTS = serve._make_job_slots(
+        {"TRIDENT_MAX_CONCURRENT_JOBS": "1"})
+    state = {"moves": 0, "finished": False, "result": False}
+
+    class Writer:
+        def __init__(self):
+            self._lines = []
+
+        def _move(self):
+            self._lines.append("G1")
+
+    def fake(body):
+        w = Writer()
+        body["_progress"]["writer"] = w
+        body["_progress"]["total"] = 2000
+        body["_progress"]["stage"] = "toolpath"
+        try:
+            for _ in range(1500):
+                time.sleep(0.01)
+                try:
+                    w._move()
+                except Exception:
+                    pass            # must not be able to swallow the cancel
+                state["moves"] += 1
+            state["result"] = True
+            return {"gcode": "full"}
+        finally:
+            state["finished"] = True
+    serve.generate_design = fake
+    httpd = _serve_on_a_port()
+    port = httpd.server_address[1]
+    try:
+        s = socket.create_connection(("127.0.0.1", port), 30)
+        s.sendall(b"POST /api/generate_stream HTTP/1.0\r\n"
+                  b"Content-Length: 2\r\n\r\n{}")
+        while b"progress" not in s.recv(4096):
+            pass
+        s.close()
+        deadline = time.time() + 10
+        while not state["finished"] and time.time() < deadline:
+            time.sleep(0.05)
+        check(state["finished"] and not state["result"]
+              and state["moves"] < 1500,
+              "cancel: a disconnected stream stops generating and yields no "
+              "result", state)
+        got = serve._JOB_SLOTS.acquire(timeout=5)
+        check(got, "cancel: the slot is released")
+        if got:
+            serve._JOB_SLOTS.release()
+    finally:
+        serve.generate_design, serve._JOB_SLOTS = saved
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_cancel_stops_the_real_writer():
+    progress = serve._Progress()
+    writer = serve.GcodeWriter(profile=serve.TRIDENT, line_width=0.45,
+                               layer_height=0.3, print_speed=40,
+                               first_layer_speed=18)
+    progress["writer"] = writer
+    writer.travel(100, 100, 1)
+    progress.cancel()
+    for name, call in (
+            ("travel", lambda: writer.travel(101, 100, 1)),
+            ("extrude", lambda: writer.extrude_to(102, 100, 1)),
+            ("progress publish",
+             lambda: progress.__setitem__("analyzed", 1))):
+        try:
+            call()
+            check(False, "cancel: %s raises after cancel" % name)
+        except serve._JobCancelled:
+            check(True, "cancel: %s raises after cancel" % name)
+
+
+def test_printer_key_rejects_a_trailing_newline():
+    # The key goes into a Content-Disposition header; "$" would allow "\n".
+    check(bool(printer_store._KEY_RE.match("custom_x")), "key: a normal key is accepted")
+    for bad in ("custom_x\n", "custom_x\r\n", "custom_x\nX-Evil: 1"):
+        check(not printer_store._KEY_RE.match(bad), "key: %r is refused" % bad)
+
+
 def main() -> int:
+    test_printer_key_rejects_a_trailing_newline()
+    test_loop_clamps_apply_without_a_probe()
+    test_resumed_fabric_starts_at_the_seam_angle()
+    test_crown_retract_stays_in_place_with_wipe()
+    test_volumetric_cap_includes_flow_multiplier()
+    test_end_lift_is_bounded()
+    test_writer_findings_reach_the_report()
+    test_server_notes_and_ffd_cap()
+    test_slope_check_uses_the_narrowest_shape_radius()
     test_json_body_accepts_a_real_design()
     test_json_body_rejects_oversized()
     test_lying_content_length_cannot_exhaust_memory()
@@ -432,6 +943,15 @@ def main() -> int:
     test_no_session_fallback_cannot_evict_a_session()
     test_put_signature_stays_backwards_compatible()
     test_lookup_sites_all_go_through_the_helper()
+    test_unmeasurable_bodies_never_generate()
+    test_log_lines_have_no_control_characters()
+    test_printer_meta_is_filtered()
+    test_uploader_evicts_their_own_meshes_first()
+    test_hosting_limits()
+    test_job_slots()
+    test_read_timeout_does_not_cut_off_slow_work()
+    test_disconnect_cancels_generation()
+    test_cancel_stops_the_real_writer()
     _reset_cache()
 
     if _FAILURES:

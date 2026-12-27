@@ -41,7 +41,7 @@ class OrcaGcodeParseError(ValueError):
 class OrcaMove:
     x: float
     y: float
-    z: float
+    z: float | None            # None = no Z stated yet, so the height is UNKNOWN
     e_delta: float | None      # None = no E on this line (a pure travel/feed-rate line)
     feed_mm_s: float | None    # None = F unchanged from the previous move
 
@@ -127,7 +127,10 @@ def parse_orca_gcode(text: str) -> list[OrcaMove]:
     stripped = _command_text(text)
     moves: list[OrcaMove] = []
 
-    x = y = z = 0.0
+    x = y = 0.0
+    # Z is UNKNOWN until Orca states it: real output travels in XY first, and
+    # assuming 0.0 replays that travel as a diagonal onto the plate.
+    z: float | None = None
     absolute_e = True   # G-code convention before any M82/M83 is seen
     e_abs = 0.0          # running absolute E position, meaningful only in M82 mode
     feed: float | None = None
@@ -209,6 +212,12 @@ def parse_orca_gcode(text: str) -> list[OrcaMove]:
                 e_abs = e_here
             else:
                 e_delta = e_here
+
+        if (new_z is None and e_delta is not None and e_delta > 0
+                and (new_x != x or new_y != y)):
+            raise OrcaGcodeParseError(
+                f"line {line_no}: extruding move before any Z height was stated"
+            )
 
         moves.append(OrcaMove(x=new_x, y=new_y, z=new_z, e_delta=e_delta, feed_mm_s=feed))
         x, y, z = new_x, new_y, new_z

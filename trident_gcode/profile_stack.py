@@ -23,6 +23,8 @@ from .mesh import (
     mesh_bounds,
     slice_outer_loop,
     slice_segments,
+    significant_open_chains,
+    stitch_chains,
     stitch_loops,
     resample_closed,
     align_start,
@@ -277,7 +279,11 @@ def top_contour_from_mesh(
     # Sliver filtering mirrors analyze_vase_compatibility's area_eps so
     # tessellation noise is not counted as a second post.
     segs = slice_segments(tris, z)
-    loops = stitch_loops(segs) if segs else []
+    loops, opened = stitch_chains(segs) if segs else ([], [])
+    if significant_open_chains(loops, opened, area_eps):
+        raise ValueError(
+            "the cross-section at z=%.3f mm is not closed - the mesh has a gap "
+            "or missing triangle there. Repair the STL and re-upload it." % z)
     if loops:
         areas = [abs(_polygon_area(lp)) for lp in loops]
         big = max(areas)

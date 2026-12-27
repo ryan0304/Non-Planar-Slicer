@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trident - Non-planar G-code generator</title>
+<meta name="description" content="Generate continuous, wavy, single-bead non-planar G-code from parameters. No Grasshopper. Print-verified on one machine so far: the author's Voron Trident.">
+<link rel="canonical" href="https://trident.mmucybertron.com/">
+<meta property="og:url" content="https://trident.mmucybertron.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Trident">
+<meta property="og:title" content="Trident - Non-planar G-code generator">
+<meta property="og:description" content="Generate continuous, wavy, single-bead non-planar G-code from parameters. No Grasshopper. Print-verified on one machine so far: the author's Voron Trident.">
+<meta property="og:image" content="https://trident.mmucybertron.com/assets/shots/02-wave-vase.png">
+<meta property="og:image:width" content="1568">
+<meta property="og:image:height" content="652">
+<meta property="og:image:alt" content="A wave-textured vase toolpath in Trident's G-code viewer">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Trident - Non-planar G-code generator">
+<meta name="twitter:description" content="Generate continuous, wavy, single-bead non-planar G-code from parameters. No Grasshopper. Print-verified on one machine so far: the author's Voron Trident.">
+<meta name="twitter:image" content="https://trident.mmucybertron.com/assets/shots/02-wave-vase.png">
+<link rel="icon" href="assets/brand/trident-favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/style.css">
+<!-- Marks the document as script-capable BEFORE the stylesheet can hide
+     anything. The scroll-reveal system starts elements at opacity 0 and needs
+     JS to reveal them, so if this class is absent -- JS blocked, a CDN-less
+     corporate proxy eating the file, an error earlier in the page -- the CSS
+     leaves every revealed section fully visible instead of rendering a blank
+     page below the hero. Inline and first so there is no flash of hidden
+     content. -->
+<script>document.documentElement.className += ' js';</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header" id="site-header">
+  <div class="nav-inner">
+    <a class="brand" href="#top">
+      <svg id="brand-mark-header" class="brand-mark simple" width="22" height="22" viewBox="0 0 96 96" aria-hidden="true">
+        <path class="mark-base" d="M 22.000,78.000 L 22.000,30.000 L 35.000,58.000 L 48.000,18.000 L 61.000,58.000 L 74.000,30.000 L 74.000,78.000"/>
+        <path class="mark-highlight" d="M 22.000,78.000 L 22.000,30.000 L 35.000,58.000 L 48.000,18.000 L 61.000,58.000 L 74.000,30.000 L 74.000,78.000"/>
+      </svg>
+      <span>TRIDENT</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#why">How it works</a>
+      <a href="#features">Features</a>
+      <a href="#commercial">For business</a>
+      <a href="#safety">Safety</a>
+    </nav>
+    <a class="btn btn-primary btn-small" id="nav-cta" href="/viewer/index.html">Open the designer</a>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- ============================================================
+     S1 -- Hero
+     ============================================================ -->
+<section class="hero" id="top" aria-label="Introduction">
+  <canvas id="hero-canvas" class="hero-canvas" aria-hidden="true"></canvas>
+  <div class="hero-inner">
+    <p class="pill">FREE WHILE IN DEVELOPMENT</p>
+    <h1>Non-planar printing, without learning Grasshopper first.</h1>
+    <p class="hero-sub">Trident generates continuous, wavy, single-bead toolpaths straight from parameters -- no mesh modelling, no visual scripting, and no post-processing a slicer's output. Move a slider, watch the toolpath change, download G-code checked against your printer profile.</p>
+    <div class="hero-ctas">
+      <a class="btn btn-primary" id="hero-cta-primary" href="/viewer/index.html">Open the designer</a>
+      <a class="btn btn-secondary" id="hero-cta-secondary" href="#why">See how it works</a>
+    </div>
+    <ul class="stat-chips">
+      <li>NO ACCOUNT</li>
+      <li>NO INSTALL</li>
+      <li>USES YOUR PRINTER'S LIMITS</li>
+    </ul>
+  </div>
+  <div class="scroll-hint" id="scroll-hint" aria-hidden="true"><span></span></div>
+</section>
+
+<!-- ============================================================
+     S1b -- Proof: what actually comes out the other end
+     ============================================================ -->
+<section class="section proof" id="proof" aria-label="What the generator emits">
+  <div class="section-inner">
+    <span class="eyebrow reveal">WHAT THE GENERATOR EMITS</span>
+    <div class="proof-shots stagger" data-stagger="80">
+      <figure class="shot-frame reveal">
+        <div class="chrome-bar" aria-hidden="true">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          <span class="title">trident -- wave vase</span>
+        </div>
+        <img src="assets/shots/02-wave-vase.webp" alt="Trident's G-code viewer showing a wave-textured vase toolpath, one continuous bead from base to rim" width="1568" height="652" loading="lazy">
+      </figure>
+      <figure class="shot-frame reveal">
+        <div class="chrome-bar" aria-hidden="true">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          <span class="title">trident -- loop fabric</span>
+        </div>
+        <img src="assets/shots/03-loop-fabric.webp" alt="Trident's G-code viewer showing a knitted loop-fabric wall toolpath, with looped excursions interlocking row to row" width="1568" height="652" loading="lazy">
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================
+     S2 -- Why this exists
+     ============================================================ -->
+<section class="section why" id="why" aria-labelledby="why-h">
+  <div class="section-inner">
+    <h2 class="reveal" id="why-h">The look isn't the hard part. The learning curve is.</h2>
+    <div class="why-copy">
+      <p class="reveal">Everyone who has seen a seamless non-planar vase has gone looking for how it was made, and found the same answer: learn Rhino, then learn Grasshopper, then learn enough about toolpaths to write your own definition. That route works. It also takes months, and the definition tends to break the moment you want a different shape.</p>
+      <p class="reveal">We think the learning curve is the actual problem, not the geometry. The geometry is a few hundred lines of maths. The barrier is that until now the only way in ran through a professional CAD stack. So this is the shortcut: the same class of output, driven by controls you can understand in five minutes, on hardware you already own.</p>
+    </div>
+
+    <div class="compare-table reveal" role="table" aria-label="The usual route, compared with Trident">
+      <div class="compare-row compare-head" role="row">
+        <div class="compare-cell col-usual" role="columnheader">The usual route</div>
+        <div class="compare-cell col-trident" role="columnheader">Trident</div>
+      </div>
+      <div class="compare-row" role="row">
+        <div class="compare-cell col-usual" role="cell">Rhino plus Grasshopper, and a paid Rhino licence</div>
+        <div class="compare-cell col-trident" role="cell">A browser tab</div>
+      </div>
+      <div class="compare-row" role="row">
+        <div class="compare-cell col-usual" role="cell">Weeks to months before a first print</div>
+        <div class="compare-cell col-trident" role="cell">First G-code in an afternoon</div>
+      </div>
+      <div class="compare-row" role="row">
+        <div class="compare-cell col-usual" role="cell">A definition that breaks when the shape changes</div>
+        <div class="compare-cell col-trident" role="cell">Controls that stay controls</div>
+      </div>
+      <div class="compare-row" role="row">
+        <div class="compare-cell col-usual" role="cell">Post-process a slicer's output and hope Z survives</div>
+        <div class="compare-cell col-trident" role="cell">Toolpaths generated directly, Z continuous by design</div>
+      </div>
+      <div class="compare-row" role="row">
+        <div class="compare-cell col-usual" role="cell">Your machine's limits are your problem</div>
+        <div class="compare-cell col-trident" role="cell">Reads your printer config and refuses to exceed it</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================
+     S2b -- Four steps, no CAD
+     ============================================================ -->
+<section class="section steps" id="steps" aria-labelledby="steps-h">
+  <div class="section-inner">
+    <h2 class="reveal" id="steps-h">Four steps, no CAD.</h2>
+    <ol class="steps-row stagger" data-stagger="90">
+      <li class="step reveal">
+        <span class="eyebrow">STEP 01</span>
+        <h3>Pick a shape</h3>
+        <p>Pick a circle, star or square outline, or start from one of eight presets. Or upload an STL and let it follow that instead.</p>
+      </li>
+      <li class="step reveal">
+        <span class="eyebrow">STEP 02</span>
+        <h3>Move the controls</h3>
+        <p>Height, twist, ovality, wall thickness, wave amplitude. The 3D preview redraws as you drag.</p>
+      </li>
+      <li class="step reveal">
+        <span class="eyebrow">STEP 03</span>
+        <h3>Add a texture</h3>
+        <p>Seven wall patterns with depth and repeat controls, or the knitted loop fabric in seven styles.</p>
+      </li>
+      <li class="step reveal">
+        <span class="eyebrow">STEP 04</span>
+        <h3>Export G-code</h3>
+        <p>Checked against your printer profile's limits, then downloaded. No slicer in the loop, unless you turn on the optional solid base, which uses OrcaSlicer.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<!-- ============================================================
+     S3 -- What non-planar actually means
+     ============================================================ -->
+<section class="section explainer" id="explainer" aria-labelledby="explainer-h">
+  <div class="section-inner two-col">
+    <div class="explainer-copy">
+      <h2 class="reveal" id="explainer-h">Layers are a compromise. This one is optional.</h2>
+      <p class="reveal">Ordinary slicing cuts a model into flat horizontal layers. Within a layer the nozzle sits at exactly one height, which is where stair-stepping, visible layer lines, and weak bonding between layers all come from.</p>
+      <p class="reveal">Non-planar lets Z move continuously along the path, so the bead follows the surface instead of approximating it in steps. On a Voron Trident the bed rises and falls as a level unit while nozzle height is modulated along the path -- the correct way to do it on lockstep Z steppers, with no custom kinematics and nothing exotic bolted to the machine.</p>
+    </div>
+    <div class="morph-wrap reveal">
+      <svg id="morph-figure" class="morph-figure" viewBox="0 0 400 320" role="img" aria-label="Diagram morphing from stair-stepped flat layers into a smooth continuous-Z wave"></svg>
+      <div class="morph-labels">
+        <span class="label-a mono" id="morph-label-a">FLAT LAYERS</span>
+        <span class="label-b mono" id="morph-label-b">CONTINUOUS Z</span>
+      </div>
+    </div>
+  </div>
+  <div class="section-inner shot-row reveal">
+    <figure class="shot-frame">
+      <div class="chrome-bar" aria-hidden="true">
+        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        <span class="title">trident -- g-code view</span>
+      </div>
+      <img src="assets/shots/04-gcode-view.webp" alt="Trident's G-code view, showing the exact toolpath the generator emits, rendered in the 3D preview" width="1568" height="652" loading="lazy">
+      <figcaption>The exact toolpath the generator emits, not an approximation of it.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============================================================
+     S4 -- What it does
+     ============================================================ -->
+<section class="section features" id="features" aria-labelledby="features-h">
+  <div class="section-inner">
+    <h2 class="reveal" id="features-h">What you get to play with</h2>
+
+    <div class="feature-grid stagger" data-stagger="60">
+      <article class="feature-card reveal">
+        <h3>Parametric vessels</h3>
+        <p>Circle, star and square outlines with twist, ovality, spine offset, wall thickness and silhouette. Optional solid planar base, sliced by OrcaSlicer where it is available.</p>
+        <span class="mono">3D control cage + per-point editing</span>
+      </article>
+
+      <article class="feature-card reveal">
+        <div class="card-num count-up" data-count="8" aria-hidden="true">8</div>
+        <h3>Eight wall textures</h3>
+        <p>Seven radius-displacement patterns that cost zero Z budget and cannot reach the probe, plus a knitted loop fabric.</p>
+        <span class="mono">vwave / hwave / ripple / diamond / bubbles / pleats / hammered</span>
+      </article>
+
+      <article class="feature-card reveal">
+        <div class="card-num count-up" data-count="7" aria-hidden="true">7</div>
+        <h3>Loop fabric</h3>
+        <p>A knitted, chainmail-like wall built from looped excursions that interlock row to row, in seven styles.</p>
+        <span class="mono">tiedspikes / chainmail / fineknit / opennet / ribs / zigzag / scallops</span>
+      </article>
+
+      <article class="feature-card reveal">
+        <h3>Follow a real surface</h3>
+        <p>Import an STL and wrap a continuous spiral around its cross-sections, or drape a conformal shell over its top surface.</p>
+        <span class="mono">STL in, one unbroken path out</span>
+      </article>
+
+      <article class="feature-card reveal">
+        <h3>See it before you print</h3>
+        <p>A draft preview that updates as you drag, then the exact toolpath the generator emits, in the same 3D view.</p>
+        <span class="mono">up to 50 steps of undo/redo</span>
+      </article>
+
+      <article class="feature-card reveal">
+        <div class="card-num count-up" data-count="5" aria-hidden="true">5</div>
+        <h3>Your printer, your limits</h3>
+        <p>Import a Klipper printer.cfg, an OrcaSlicer or Bambu Studio .json, a Cura .def.json, a PrusaSlicer .ini, or a printer exported from Trident. Every ceiling comes from that profile.</p>
+        <span class="mono">validating parser, not a trusting one</span>
+      </article>
+    </div>
+
+    <figure class="shot-frame shot-wide reveal">
+      <div class="chrome-bar" aria-hidden="true">
+        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        <span class="title">trident -- designer</span>
+      </div>
+      <img src="assets/shots/01-designer-default.webp" alt="The Trident designer's default view: parametric controls on the left, a live 3D preview of the vessel on the right" width="1568" height="652" loading="lazy">
+    </figure>
+  </div>
+</section>
+
+<!-- ============================================================
+     S5 -- The commercial case
+     ============================================================ -->
+<section class="section commercial" id="commercial" aria-labelledby="commercial-h">
+  <div class="section-inner">
+    <h2 class="reveal" id="commercial-h">Why a business would care</h2>
+    <p class="lead reveal">Short-run printed goods usually die on one of two costs: finishing labour, or tooling. Non-planar surfaces attack both.</p>
+
+    <ul class="commercial-list">
+      <li class="commercial-item reveal">
+        <div class="commercial-text">
+          <h3>A surface with intent.</h3>
+          <p>Continuous beads, non-planar waves and deliberate wall texture give a part a look that flat layers do not.</p>
+        </div>
+      </li>
+
+      <li class="commercial-item has-shot reveal">
+        <div class="commercial-text">
+          <h3>Texture without a finishing step.</h3>
+          <p>The surface pattern is part of the toolpath, so it is printed in rather than added afterwards by hand.</p>
+        </div>
+        <figure class="commercial-shot shot-frame">
+          <div class="chrome-bar" aria-hidden="true">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+            <span class="title">trident -- wave vase</span>
+          </div>
+          <img src="assets/shots/02-wave-vase.webp" alt="A wave-textured vase toolpath in Trident's G-code viewer, with a continuous non-planar surface" width="1568" height="652" loading="lazy">
+        </figure>
+      </li>
+
+      <li class="commercial-item has-shot flip reveal">
+        <div class="commercial-text">
+          <h3>Texture that tooling cannot price.</h3>
+          <p>Injection moulding a knitted surface means a mould nobody can justify at two hundred units. Here the texture is a parameter, so it costs the same at one unit as at a thousand.</p>
+        </div>
+        <figure class="commercial-shot shot-frame">
+          <div class="chrome-bar" aria-hidden="true">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+            <span class="title">trident -- loop fabric</span>
+          </div>
+          <img src="assets/shots/03-loop-fabric.webp" alt="A knitted loop-fabric wall toolpath in Trident's G-code viewer, showing rows of loops" width="1568" height="652" loading="lazy">
+        </figure>
+      </li>
+
+      <li class="commercial-item reveal">
+        <div class="commercial-text">
+          <h3>Every unit can differ, for free.</h3>
+          <p>Retail vessels, lighting, planters, display pieces, packaging inserts, branded gifts -- a per-customer variation costs one slider move, not a new setup.</p>
+        </div>
+      </li>
+
+      <li class="commercial-item reveal">
+        <div class="commercial-text">
+          <h3>No new machine to start.</h3>
+          <p>It writes G-code for Klipper and Marlin FDM printers, with built-in profiles for Voron, Bambu Lab and Creality machines. Only the author's Voron Trident is print-verified so far.</p>
+        </div>
+      </li>
+    </ul>
+
+    <p class="honesty reveal">Economic claims here follow from how the toolpaths are generated. Claims about how a given material or machine finishes are not ours to make until someone runs it.</p>
+  </div>
+</section>
+
+<!-- ============================================================
+     S6 -- Safety
+     ============================================================ -->
+<section class="section safety" id="safety" aria-labelledby="safety-h">
+  <div class="section-inner">
+    <h2 class="reveal" id="safety-h">It aims a hot nozzle at your bed. We treat that as the main problem.</h2>
+    <p class="lead reveal">Non-planar moves the nozzle closer to the plate than a normal slicer ever does, so the failure mode is a strike, not a stringy print. The guards are the product.</p>
+
+    <div class="safety-grid">
+      <ul class="safety-points stagger" data-stagger="60">
+        <li class="reveal">
+          <svg class="ok-glyph" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 10.5 L8 14.5 L16 5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Every ceiling comes from the printer profile you selected. No machine limit is ever a constant in the code.</span>
+        </li>
+        <li class="reveal">
+          <svg class="ok-glyph" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 10.5 L8 14.5 L16 5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>The server re-checks every limit the browser already checked, so a broken or hostile client still cannot request an over-limit print.</span>
+        </li>
+        <li class="reveal">
+          <svg class="ok-glyph" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 10.5 L8 14.5 L16 5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Start G-code that sets absolute extrusion is a hard error, not a warning -- it would make the printer over-extrude from the very first move.</span>
+        </li>
+        <li class="reveal">
+          <svg class="ok-glyph" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 10.5 L8 14.5 L16 5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Values like NaN and Infinity are rejected at the boundary rather than clamped, because every comparison against them silently succeeds.</span>
+        </li>
+      </ul>
+
+      <figure class="shot-frame reveal">
+        <div class="chrome-bar" aria-hidden="true">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          <span class="title">trident -- print stats</span>
+        </div>
+        <img src="assets/shots/05-printer-safety.webp" alt="Trident's G-code viewer with print statistics beside the toolpath, including a maximum Z-rate marked ok" width="1568" height="652" loading="lazy">
+      </figure>
+    </div>
+
+    <div class="safety-callout reveal" role="note">
+      <p><strong>Read this before you print.</strong> The output has only ever been verified on one machine: the author's Voron Trident. Testing on Bambu Lab A1, P1S and P2S is underway, not confirmed. Passing the validator is not the same as being tested on your printer. Import your own printer config rather than borrowing someone else's, and dry-run any new design with the extruder cold and the Z offset raised before you commit to it.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================
+     S7 -- Where it is right now
+     ============================================================ -->
+<section class="section status" id="status" aria-labelledby="status-h">
+  <div class="section-inner">
+    <h2 class="reveal" id="status-h">Free today. Still being built.</h2>
+
+    <div class="status-columns">
+      <div class="status-col reveal">
+        <h3>Working now</h3>
+        <ul class="status-working">
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Parametric shaping</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Eight wall textures, including loop fabric</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> STL import and surface following</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Live 3D preview</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Undo/redo</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Multi-printer profiles with custom printer import</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Gap-aware layer height</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Variable line width</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Optional solid planar base (uses OrcaSlicer)</li>
+          <li><span class="marker mono" aria-hidden="true">[ok]</span> Calibration prints (command line, Trident only)</li>
+        </ul>
+      </div>
+
+      <div class="status-col reveal">
+        <h3>Next</h3>
+        <ul class="status-next">
+          <li><span class="marker mono" aria-hidden="true">--</span> A feasibility study and prototype for true dynamic tri-Z bed tilt</li>
+          <li><span class="marker mono" aria-hidden="true">--</span> CLI flags for the cage and loop-fabric features that are app-only today</li>
+        </ul>
+      </div>
+    </div>
+
+    <p class="status-note reveal">Free to use, no account and no export limit, for as long as it stays in development. If that ever changes, it will change with notice.</p>
+  </div>
+</section>
+
+<!-- ============================================================
+     S8 -- Close
+     ============================================================ -->
+<section class="section cta-close" id="cta" aria-labelledby="cta-h">
+  <div class="section-inner reveal">
+    <h2 id="cta-h" class="visually-hidden">Open the designer</h2>
+    <a class="btn btn-primary btn-large" id="close-cta" href="/viewer/index.html">Open the designer</a>
+    <p>No account, no install. Built around your own printer profile.</p>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="footer-inner">
+    <svg class="brand-mark full" width="28" height="28" viewBox="8.22 12.92 80.26 80.26" aria-hidden="true">
+      <path class="mark-base" d="M 22.000,78.000 L 22.000,45.127 A 4.200 4.200 0 0 1 28.370,43.720 L 30.499,48.307 A 4.200 4.200 0 0 0 38.303,47.836 L 44.006,30.290 A 4.200 4.200 0 0 1 51.994,30.290 L 57.697,47.836 A 4.200 4.200 0 0 0 65.501,48.307 L 67.630,43.720 A 4.200 4.200 0 0 1 74.000,45.127 L 74.000,78.000"/>
+      <path class="mark-highlight" d="M 22.000,78.000 L 22.000,45.127 A 4.200 4.200 0 0 1 28.370,43.720 L 30.499,48.307 A 4.200 4.200 0 0 0 38.303,47.836 L 44.006,30.290 A 4.200 4.200 0 0 1 51.994,30.290 L 57.697,47.836 A 4.200 4.200 0 0 0 65.501,48.307 L 67.630,43.720 A 4.200 4.200 0 0 1 74.000,45.127 L 74.000,78.000"/>
+      <circle class="mark-dot" cx="74" cy="78" r="3.2"/>
+    </svg>
+    <span class="footer-name">Trident Non-Planar G-code Generator</span>
+    <span>Built by MMU Cybertron.</span>
+    <span class="footer-links">
+      <a id="footer-cta" href="/viewer/index.html">Open the app</a>
+    </span>
+  </div>
+</footer>
+
+<script src="js/hero.js"></script>
+<script src="js/morph.js"></script>
+<script src="js/site.js"></script>
+</body>
+</html>

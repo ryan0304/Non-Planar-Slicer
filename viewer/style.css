@@ -2465,6 +2465,9 @@ input[type=radio]:active:not(:disabled) {
   gap: 6px;
 }
 
+/* The two notices above the filament bar share .mb-notice's look. */
+#filament-notice, #design-notice { overflow-wrap: anywhere; }
+
 .mb-notice-warn {
   background: rgba(255, 180, 84, .10);
   border: 1px solid var(--warn);
@@ -4745,6 +4748,14 @@ body.hints-hidden .hint {
   .draft-preview-label {
     top: 8px;
     left: 8px;
+  }
+}
+
+/* On a short, narrow canvas the Measure rail's default spot is on top of the
+   navigation cube (left edge, 132px wide). Start it to the cube's right. */
+@media (max-width:560px) {
+  .tool-rail {
+    left: 156px;
   }
 }
 

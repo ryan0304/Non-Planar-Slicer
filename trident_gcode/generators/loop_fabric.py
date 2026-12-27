@@ -197,9 +197,9 @@ def build_loop_fabric(
     mode = spec.stitch_mode if spec.stitch_mode in ("dip", "spike") else "dip"
     loop_h = max(row_mm + _INTERLOCK_MM, spec.up_mm)  # exceed pitch to interlock
     wave_amp = max(0.0, spec.wave_amp)
-    # Machine Z-excursion ceiling: on probe-behind-nozzle machines (Trident)
-    # the nozzle may only sit z_amp_max below nearby printed material, or the
-    # trailing probe strikes the fabric. Probe-less printers ride free.
+    # Machine Z-excursion ceiling: the nozzle may only sit z_amp_max below
+    # nearby printed material, or the toolhead (trailing probe, duct, heater
+    # block) strikes the fabric. Applies on EVERY printer, probe or not.
     z_cap = getattr(profile, "z_amp_max", 0.95)
     # Refuse rather than emit a fabric that cannot hold together. Below this
     # clearance the dip-mode clamp further down drives loop_h under row_mm --
@@ -221,11 +221,10 @@ def build_loop_fabric(
         # Spikes rise ABOVE the line: the probe exposure is only the NEXT
         # row's pass below the standing tips = (loop_h - row_mm). Probed
         # machines can therefore keep full open rows in this mode.
-        if profile.has_probe and (loop_h - row_mm) > z_cap:
+        if (loop_h - row_mm) > z_cap:
             loop_h = row_mm + z_cap
             z_clamped = True
-        if (wave_amp > 0.0 and profile.has_probe
-                and (loop_h - row_mm) + 2.0 * wave_amp > z_cap):
+        if wave_amp > 0.0 and (loop_h - row_mm) + 2.0 * wave_amp > z_cap:
             wave_amp = max(0.0, (z_cap - (loop_h - row_mm)) / 2.0)
             z_clamped = True
     else:
@@ -238,8 +237,7 @@ def build_loop_fabric(
             # result can no longer invert (loop shorter than the pitch).
             row_mm = min(row_mm, max(loop_h - _INTERLOCK_MM, _MIN_ROW_MM))
             z_clamped = True
-        if (wave_amp > 0.0 and profile.has_probe
-                and loop_h + 2.0 * wave_amp > z_cap):
+        if wave_amp > 0.0 and loop_h + 2.0 * wave_amp > z_cap:
             wave_amp = max(0.0, (z_cap - loop_h) / 2.0)
             z_clamped = True
     n_waves = max(1, spec.waves)
@@ -365,7 +363,9 @@ def build_loop_fabric(
         writer.comment(
             f"NOTE: loop height clamped to {loop_h:.2f}mm / row to {row_mm:.2f}mm "
             f"({profile.name} z_amp_max={z_cap}mm - {reason})")
-    sx = cx + _radius(seam_theta, 0.0)
+    r0 = _radius(seam_theta, 0.0)
+    sx = cx + r0 * math.cos(seam_theta)
+    sy = cy + r0 * math.sin(seam_theta)
     writer.comment("move to fabric start")
     # start_z: the bottom of the cuff (z0) when this function is about to
     # print one, or straight to the row loop's own entry point (cuff_top,
@@ -378,8 +378,8 @@ def build_loop_fabric(
     start_z = cuff_top if resume else z0
     if not resume:
         writer.safe_lift(start_z + travel_z_clearance)
-    writer.travel(sx, cy, start_z + travel_z_clearance)
-    writer.travel(sx, cy, start_z)
+    writer.travel(sx, sy, start_z + travel_z_clearance)
+    writer.travel(sx, sy, start_z)
     writer.unretract()
 
     cuff_pts = 0
@@ -510,7 +510,7 @@ def build_loop_fabric(
                         # tie. Optional retract kills melt pressure during
                         # the pause; re-prime before descending.
                         if spec.tip_retract_mm > 0.0:
-                            writer.retract(spec.tip_retract_mm)
+                            writer.retract(spec.tip_retract_mm, wipe=False)
                         if spec.dwell_ms > 0:
                             writer.dwell(spec.dwell_ms)
                         if spec.tip_retract_mm > 0.0:

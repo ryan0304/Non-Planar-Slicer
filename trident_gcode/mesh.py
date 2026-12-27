@@ -14,7 +14,6 @@ Limitations (matching the continuous single-wall use case):
 from __future__ import annotations
 
 import math
-import re
 import struct
 from collections import defaultdict
 
@@ -36,12 +35,18 @@ def load_stl(path: str) -> list[Triangle]:
     if len(data) == 84 + count * 50:
         return _load_binary(data, count)
 
-    # Otherwise treat as ASCII.
-    tris = _load_ascii(data.decode("utf-8", "replace"))
-    if tris:
-        return tris
-    # Last resort: attempt binary anyway.
-    return _load_binary(data, count)
+    # A leading "solid" marks ASCII -- but some binary headers say it too.
+    head = data[:1024].lstrip(b"\xef\xbb\xbf \t\r\n")
+    if head[:5].lower() == b"solid" and b"\0" not in data:
+        return _load_ascii(data.decode("utf-8", "replace"))
+
+    # Binary with trailing bytes is accepted; binary that is short is not.
+    if len(data) >= 84 + count * 50 and count:
+        return _load_binary(data, count)
+    raise ValueError(
+        "STL is truncated or malformed: not ASCII, and its header declares %d "
+        "triangles (%d bytes) but the file is %d bytes"
+        % (count, 84 + count * 50, len(data)))
 
 
 def _nonfinite_error(index: int) -> ValueError:
@@ -82,25 +87,53 @@ def _load_binary(data: bytes, count: int) -> list[Triangle]:
     return tris
 
 
-_VERTEX_RE = re.compile(
-    r"vertex\s+(-?[\d.eE+]+)\s+(-?[\d.eE+]+)\s+(-?[\d.eE+]+)"
-)
-
-
 def _load_ascii(text: str) -> list[Triangle]:
+    """Parse ASCII STL, rejecting (never skipping) anything unreadable: one
+    dropped vertex shifts every triangle after it."""
     isfinite = math.isfinite
-    verts: list[Vec3] = []
-    for j, (a, b, c) in enumerate(_VERTEX_RE.findall(text)):
-        # float() accepts "1e999" and hands back inf, and "nan"/"inf" spellings
-        # are only kept out by the regex's character class -- neither is a
-        # guarantee, so the value itself is what gets checked.
-        v = (float(a), float(b), float(c))
-        if not (isfinite(v[0]) and isfinite(v[1]) and isfinite(v[2])):
-            raise _nonfinite_error(j // 3)
-        verts.append(v)
     tris: list[Triangle] = []
-    for i in range(0, len(verts) - 2, 3):
-        tris.append((verts[i], verts[i + 1], verts[i + 2]))
+    facet: list[Vec3] = []
+    ended = False
+    tokens: list[str] = []
+    for line in text.splitlines():
+        words = line.split()
+        first = words[0].lower().lstrip("\ufeff") if words else ""
+        if first == "endsolid":
+            ended = True
+        elif first != "solid":      # the solid's name is free text
+            if words:
+                ended = False
+            tokens.extend(words)
+
+    i, n = 0, len(tokens)
+    while i < n:
+        word = tokens[i].lower()
+        if word == "vertex":
+            try:
+                v = (float(tokens[i + 1]), float(tokens[i + 2]),
+                     float(tokens[i + 3]))
+            except (ValueError, IndexError):
+                raise ValueError(
+                    "ASCII STL triangle %d has an unreadable or missing vertex "
+                    "coordinate" % len(tris)) from None
+            # float() accepts "nan"/"inf"/"1e999", so check the value itself.
+            if not (isfinite(v[0]) and isfinite(v[1]) and isfinite(v[2])):
+                raise _nonfinite_error(len(tris))
+            facet.append(v)
+            i += 4
+            continue
+        if word == "endfacet":
+            if len(facet) != 3:
+                raise ValueError(
+                    "ASCII STL triangle %d has %d vertices, not 3"
+                    % (len(tris), len(facet)))
+            tris.append((facet[0], facet[1], facet[2]))
+            facet = []
+        i += 1
+    if facet or not ended or not tris:
+        raise ValueError(
+            "ASCII STL is truncated or malformed (%d complete triangles, no "
+            "clean 'endsolid' after them)" % len(tris))
     return tris
 
 
@@ -151,10 +184,23 @@ def _polygon_area(loop: list[Vec2]) -> float:
     return a / 2.0
 
 
-def stitch_loops(segs: list[tuple[Vec2, Vec2]], eps: float = 1e-4) -> list[list[Vec2]]:
-    """Connect intersection segments end-to-end into closed loops."""
+# Largest gap (mm) still treated as the same point when closing a contour. A
+# wider break means part of the outline is missing from the mesh.
+_CLOSE_GAP = 0.05
+
+
+def stitch_chains(
+    segs: list[tuple[Vec2, Vec2]], eps: float = 1e-4,
+) -> tuple[list[list[Vec2]], list[list[Vec2]]]:
+    """Connect intersection segments end-to-end. Returns (closed, open)."""
     def key(p: Vec2) -> tuple[int, int]:
         return (round(p[0] / eps), round(p[1] / eps))
+
+    def cell(p: Vec2) -> tuple[int, int]:
+        return (math.floor(p[0] / _CLOSE_GAP), math.floor(p[1] / _CLOSE_GAP))
+
+    def gap(a: Vec2, b: Vec2) -> float:
+        return math.hypot(a[0] - b[0], a[1] - b[1])
 
     endmap: dict[tuple[int, int], list[int]] = defaultdict(list)
     for i, (p, q) in enumerate(segs):
@@ -162,33 +208,84 @@ def stitch_loops(segs: list[tuple[Vec2, Vec2]], eps: float = 1e-4) -> list[list[
         endmap[key(q)].append(i)
 
     used = [False] * len(segs)
-    loops: list[list[Vec2]] = []
+    near: dict[tuple[int, int], list[int]] = {}   # built only if a chain breaks
+
+    def step(cur: Vec2) -> Vec2 | None:
+        """Consume an unused segment continuing from *cur*; return its far end."""
+        k = key(cur)
+        for j in endmap.get(k, ()):
+            if not used[j]:
+                used[j] = True
+                a, b = segs[j]
+                return b if key(a) == k else a
+        if not near:
+            for j, (a, b) in enumerate(segs):
+                near.setdefault(cell(a), []).append(j)
+                near.setdefault(cell(b), []).append(j)
+        cx, cy = cell(cur)
+        best = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in near.get((cx + dx, cy + dy), ()):
+                    if used[j]:
+                        continue
+                    a, b = segs[j]
+                    for here, there in ((a, b), (b, a)):
+                        d = gap(cur, here)
+                        if d <= _CLOSE_GAP and (best is None or d < best[0]):
+                            best = (d, j, there)
+        if best is None:
+            return None
+        used[best[1]] = True
+        return best[2]
+
+    closed_loops: list[list[Vec2]] = []
+    open_chains: list[list[Vec2]] = []
     for start in range(len(segs)):
         if used[start]:
             continue
         used[start] = True
         p, q = segs[start]
         loop = [p, q]
-        cur = q
         start_key = key(p)
+        closed = False
         while True:
-            k = key(cur)
-            nxt = None
-            for j in endmap[k]:
-                if not used[j]:
-                    nxt = j
-                    break
+            nxt = step(loop[-1])
             if nxt is None:
                 break
-            used[nxt] = True
-            a, b = segs[nxt]
-            cur = b if key(a) == k else a
-            loop.append(cur)
-            if key(cur) == start_key:
+            loop.append(nxt)
+            if key(nxt) == start_key:
+                closed = True
                 break
-        if len(loop) >= 4:
-            loops.append(loop)
-    return loops
+        if not closed:
+            # Extend from the other end too, so one break in the outline does
+            # not leave the part before the start segment behind.
+            front: list[Vec2] = []
+            while True:
+                nxt = step(front[-1] if front else p)
+                if nxt is None:
+                    break
+                front.append(nxt)
+            loop = front[::-1] + loop
+            closed = len(loop) > 2 and gap(loop[0], loop[-1]) <= _CLOSE_GAP
+        if not closed:
+            open_chains.append(loop)
+        elif len(loop) >= 4:
+            closed_loops.append(loop)
+    return closed_loops, open_chains
+
+
+def stitch_loops(segs: list[tuple[Vec2, Vec2]], eps: float = 1e-4) -> list[list[Vec2]]:
+    """Connect intersection segments end-to-end into closed loops."""
+    return stitch_chains(segs, eps)[0]
+
+
+def significant_open_chains(closed: list, opened: list,
+                            area_eps: float = 0.01) -> list:
+    """Open chains big enough to be a broken outline, not a stray sliver."""
+    big = max((abs(_polygon_area(c)) for c in closed + opened), default=0.0)
+    return [c for c in opened
+            if big > 0.0 and abs(_polygon_area(c)) >= area_eps * big]
 
 
 def slice_outer_loop(tris: list[Triangle], h: float) -> list[Vec2] | None:
@@ -196,8 +293,14 @@ def slice_outer_loop(tris: list[Triangle], h: float) -> list[Vec2] | None:
     segs = slice_segments(tris, h)
     if not segs:
         return None
-    loops = stitch_loops(segs)
+    loops, opened = stitch_chains(segs)
     if not loops:
+        return None
+    # A broken chain at least as big as the best closed loop means the outline
+    # itself is missing: returning a hole or an island in its place would be
+    # printing a different shape.
+    biggest = max(abs(_polygon_area(lp)) for lp in loops)
+    if any(abs(_polygon_area(c)) >= biggest for c in opened):
         return None
     outer = max(loops, key=lambda lp: abs(_polygon_area(lp)))
     if _polygon_area(outer) < 0:        # enforce CCW winding
@@ -392,6 +495,7 @@ def analyze_vase_compatibility(
     empty = 0
     hole_layers = 0
     island_layers = 0
+    open_layers = 0
     max_contours = 1
     worst_h = heights[0]
     worst_discard = 0.0
@@ -401,7 +505,10 @@ def analyze_vase_compatibility(
         if not segs:
             empty += 1
             continue
-        loops = stitch_loops(segs)
+        loops, opened = stitch_chains(segs)
+        if significant_open_chains(loops, opened, area_eps):
+            open_layers += 1
+            continue
         if not loops:
             empty += 1
             continue
@@ -440,9 +547,14 @@ def analyze_vase_compatibility(
                 worst_discard = frac
 
     star_convex = _is_star_convex(base_loop) if base_loop else False
-    compatible = (hole_layers == 0 and island_layers == 0)
+    compatible = (hole_layers == 0 and island_layers == 0 and open_layers == 0)
 
     notes: list[str] = []
+    if open_layers:
+        notes.append(
+            "%d of %d sampled layers have an outline that does not close - the "
+            "mesh has a gap or missing triangle. Repair it before printing."
+            % (open_layers, n))
     if island_layers:
         notes.append(
             "%d of %d sampled layers contain separate islands - only the largest "
@@ -453,7 +565,7 @@ def analyze_vase_compatibility(
             "%d of %d sampled layers contain interior holes - the wall wraps the "
             "outer silhouette only, so holes will be paved over."
             % (hole_layers, n))
-    if not star_convex:
+    if not star_convex and (base_loop or not open_layers):
         notes.append(
             "The bottom contour is not star-convex (some rays from its centre "
             "cross the outline twice). The wall follows the true outline, but the "
@@ -476,6 +588,7 @@ def analyze_vase_compatibility(
         "hole_layers": hole_layers,
         "island_layers": island_layers,
         "empty_layers": empty,
+        "open_layers": open_layers,
         "worst_height_mm": round(worst_h, 2),
         "discarded_area_pct": round(worst_discard * 100.0, 1),
         "star_convex_base": star_convex,

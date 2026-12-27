@@ -35,7 +35,7 @@ def writer_to_fc_script(
     *,
     design_name: str = "trident_design",
     travel_speed_mm_s: float | None = None,
-    fan_percent: float = 100.0,
+    fan_percent: float | None = None,
     trident_macros: bool = True,
     do_plot: bool = True,
 ) -> str:
@@ -43,6 +43,10 @@ def writer_to_fc_script(
     p = writer.profile
     travel = (travel_speed_mm_s if travel_speed_mm_s is not None else writer.travel_speed) * 60.0
     moves = list(_compact_moves(writer))
+    # The same clamped temperatures and fan value the G-code export uses.
+    nozzle_t, bed_t = writer.clamped_temps()
+    if fan_percent is None:
+        fan_percent = min(1.0, max(0.0, writer.fan_speed)) * 100.0
 
     # Build the moves literal compactly (one tuple per line keeps diffs readable).
     moves_lines = ",\n".join(
@@ -50,30 +54,33 @@ def writer_to_fc_script(
     )
 
     if trident_macros:
-        start_gcode = (
-            f"PRINT_START EXTRUDER={writer.nozzle_temp:.0f} "
-            f"BED={writer.bed_temp:.0f} MATERIAL={writer.material}"
-        )
-        # Inject the Trident macros as raw lines (ManualGcode). 'no_primer' skips
-        # FullControl's priming line since PRINT_START already purges; 'relative_e'
-        # matches PRINT_START's M83.
+        start_gcode = p.start_gcode.format_map({
+            "nozzle_temp": nozzle_t, "bed_temp": bed_t,
+            "material": writer.material,
+        })
+        if writer.pressure_advance is not None:
+            start_gcode += ("\nM900 K%s" if p.pa_gcode_style == "marlin" else
+                            "\nSET_PRESSURE_ADVANCE ADVANCE=%s") % writer.pressure_advance
+        # Inject the profile's own start/end code as raw lines (ManualGcode).
+        # 'no_primer' skips FullControl's priming line since the start code
+        # already purges; 'relative_e' matches its M83.
         init_block = f"""initialization_data={{
         'primer': 'no_primer',
         'print_speed': {writer.print_speed * 60.0:.0f},
         'travel_speed': {travel:.0f},
-        'nozzle_temp': {writer.nozzle_temp:.0f},
-        'bed_temp': {writer.bed_temp:.0f},
+        'nozzle_temp': {nozzle_t:.0f},
+        'bed_temp': {bed_t:.0f},
         'relative_e': True,
     }},"""
         start_step = f"steps.append(fc.ManualGcode(text={start_gcode!r}))\n"
-        end_step = "steps.append(fc.ManualGcode(text='PRINT_END'))\n"
+        end_step = f"steps.append(fc.ManualGcode(text={p.end_gcode!r}))\n"
         extruder_line = "steps.append(fc.Extruder(on=True))"
     else:
         init_block = f"""initialization_data={{
         'print_speed': {writer.print_speed * 60.0:.0f},
         'travel_speed': {travel:.0f},
-        'nozzle_temp': {writer.nozzle_temp:.0f},
-        'bed_temp': {writer.bed_temp:.0f},
+        'nozzle_temp': {nozzle_t:.0f},
+        'bed_temp': {bed_t:.0f},
     }},"""
         start_step = ""
         end_step = ""

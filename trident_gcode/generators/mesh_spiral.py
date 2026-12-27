@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 
 from ..gcode import GcodeWriter
+from ..paths import floor_z
 from ..mesh import (
     Triangle,
     mesh_bounds,
@@ -158,10 +159,18 @@ def build_mesh_spiral(
             z += ramp * z_amp * math.sin(z_waves * 2.0 * math.pi * j / n)
         return z
 
+    zs: list[float] = []     # floored Z per step, so gaps follow real geometry
+    floored = 0
     for i, contour in enumerate(contours):
         for j, (lx, ly) in enumerate(contour):
             x, y = cx + lx, cy + ly
-            z = _z_at(i, j)
+            raw_z = _z_at(i, j)
+            z = floor_z(raw_z, zs[-n] if i > 0 else None, lh, wall_off,
+                        bed_z=writer.min_print_z)
+            if z != raw_z:
+                floored += 1
+                writer.z_floor_events += 1
+            zs.append(z)
             # Gap-aware layer height: this contour's z at j minus the previous
             # contour's z at the same j (the point one turn below). Constant per
             # layer today, but correct once waves ramp/rotate.
@@ -174,7 +183,7 @@ def build_mesh_spiral(
                 if not _fan_on:
                     writer.set_fan(writer.fan_speed)
                     _fan_on = True
-                gap = lh if i == 0 else z - _z_at(i - 1, j)
+                gap = lh if i == 0 else z - zs[-n - 1]
                 flow = 1.0
                 speed = writer.print_speed
             writer.extrude_to(x, y, z, speed=speed,
@@ -192,6 +201,7 @@ def build_mesh_spiral(
     return {
         "layers_printed": n_done,
         "layers_skipped": skipped,
+        "z_floor_events": floored,
         "points": n_done * n,
         "base_layers": base_layers,
         "brim_loops": brim_loops,

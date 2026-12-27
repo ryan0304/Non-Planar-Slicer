@@ -19,7 +19,7 @@ from ..blobs import LoopSpec, compute_loop_sites
 from ..gcode import GcodeWriter
 from ..paths import (_R_PATTERNS, _fade_envelope, _MAX_AMP_STEP, R_PATTERN_NAMES,
                     cage_scale, radius_speed_scale, ZoneOverride, zone_weight,
-                    zone_twist_integral)
+                    zone_twist_integral, floor_z)
 from ..profile_stack import Contour, contour_normals, interpolate_contours
 from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z
 from .continuous_spiral import emit_loop, _overhang_fan, _fan_on_threshold
@@ -447,6 +447,9 @@ def build_profile_spiral(
     _amps: list[float] = []
     _zvals: list[float] = []
     _radii: list[float] = []
+    _noms: list[float] = []     # unmodulated Z, for the floor's lead-out case
+    floored = 0
+    max_wall_z = 0.0
 
     total_steps = n_contours * n
 
@@ -487,10 +490,11 @@ def build_profile_spiral(
             # Zone Overrides: a zone's own xy_twist_turns is treated as a RATE
             # and integrated (zone_twist_integral), so the extra rotation
             # accumulates continuously instead of stepping at the zone edges
-            # (paths.py's ZoneOverride docstring) -- mirrors spiral_path()'s
-            # own shape_angle adjustment exactly, just applied to the already-
-            # sampled point instead of before shape(theta) is evaluated.
-            angle = -xy_twist_turns * 2.0 * math.pi * t
+            # (paths.py's ZoneOverride docstring). spiral_path() subtracts the
+            # twist from the angle it SAMPLES the shape at, which turns the
+            # shape by +twist; rotating the already-sampled point therefore
+            # takes the positive angle.
+            angle = xy_twist_turns * 2.0 * math.pi * t
             if zones:
                 extra = 0.0
                 for z in zones:
@@ -498,7 +502,7 @@ def build_profile_spiral(
                         extra += ((z.xy_twist_turns - xy_twist_turns)
                                   * zone_twist_integral(z, t))
                 if extra != 0.0:
-                    angle -= extra * 2.0 * math.pi
+                    angle += extra * 2.0 * math.pi
             if angle != 0.0:
                 cos_a, sin_a = math.cos(angle), math.sin(angle)
                 px, py = px * cos_a - py * sin_a, px * sin_a + py * cos_a
@@ -539,6 +543,10 @@ def build_profile_spiral(
                     norms = contour_normals(blended)
 
                 nx, ny = norms[j]
+                # The normals come from the untwisted contour: turn this one
+                # with its point, or the texture fades and inverts.
+                if angle != 0.0:
+                    nx, ny = nx * cos_a - ny * sin_a, nx * sin_a + ny * cos_a
                 theta_tex = 2.0 * math.pi * j / n
                 a = (r_waves * theta_tex
                      + 2.0 * math.pi * (r_twist_turns * t + r_phase))
@@ -606,6 +614,9 @@ def build_profile_spiral(
                                               radius_speed_ref)
                            if radius_speed_ref is not None else None)
 
+            # Radius from the cross-section's own centre, for wall tilt.
+            cur_r = math.hypot(px, py)
+
             # ---- spine offset: translate the cross-section centre in XY ---
             if spine_offset is not None:
                 sdx, sdy = spine_offset(t)
@@ -626,6 +637,12 @@ def build_profile_spiral(
                 z_base = heights[i]
 
             z = wall_off + z_base
+            if z_override is None:
+                z_nom = z
+            elif i_next != i:
+                z_nom = wall_off + heights[i] + frac * (heights[i_next] - heights[i])
+            else:
+                z_nom = wall_off + heights[i]
 
             # Z-wave modulation.
             if z_amp != 0.0:
@@ -652,9 +669,19 @@ def build_profile_spiral(
             else:
                 _amps.append(0.0)
 
+            # ---- floor: never into plastic already printed ----------------
+            below = _zvals[step_idx - n] if step_idx >= n else None
+            nom_gap = z_nom - _noms[step_idx - n] if step_idx >= n else None
+            z_floored = floor_z(z, below, lh, wall_off, nom_gap,
+                                bed_z=writer.min_print_z)
+            if z_floored != z:
+                z = z_floored
+                floored += 1
+                writer.z_floor_events += 1
+            _noms.append(z_nom)
             _zvals.append(z)
-            cur_r = math.hypot(px, py)
             _radii.append(cur_r)
+            max_wall_z = max(max_wall_z, z)
 
             # ---- gap-aware layer height ------------------------------------
             if i == 0 and base_layers == 0:
@@ -704,7 +731,12 @@ def build_profile_spiral(
                 _loop_pending = None
                 continue
             cb_w = width_callback(t) if width_callback is not None else None
+            # The flat lead-out turn closes the gap to zero by design; a
+            # clamp caused by that alone is not a finding worth reporting.
+            by_design = (step_idx >= n and i == n_contours - 1
+                         and abs(gap - (z_nom - _noms[step_idx - n])) < 1e-6)
             writer.extrude_to(x_bed, y_bed, z, speed=speed,
+                              clamp_by_design=by_design,
                               layer_height_override=gap, flow_override=flow * oh_flow,
                               line_width_override=(writer.line_width * cb_w
                                                     if cb_w is not None else None))
@@ -734,11 +766,12 @@ def build_profile_spiral(
         "base_layers": base_layers,
         "brim_loops": brim_loops,
         "footprint_radius_mm": round(fit_radius, 2),
-        "top_z_mm": round(top_z, 2),
+        "top_z_mm": round(max(top_z, max_wall_z), 2),
         "filament_mm": round(writer.total_filament_mm, 1),
         "max_z_rate_mm_s": round(writer.max_z_rate, 2),
         "layer_height_clamp_events": writer.layer_height_clamp_events,
         "width_clamp_events": writer.width_clamp_events,
+        "z_floor_events": floored,
         "loop_count": len(loop_sites),
         "bounds": writer.bounds,
     }

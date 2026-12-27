@@ -30,13 +30,18 @@ exits non-zero on any failure. Mirrors tools/test_serve_mesh_params.py's style.
 """
 from __future__ import annotations
 
+import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import serve
+from trident_gcode.analyze import analyze_gcode
+from trident_gcode.profile import PrinterProfile
 from trident_gcode.mesh import load_stl
 
 _FAILURES: list[str] = []
@@ -328,7 +333,74 @@ def test_surface_probe_note_reaches_report_text():
           "in report_text", r["report"])
 
 
+# ---------------------------------------------------------------------------
+# Analyzer: tokenising, dangerous values, cross-section, wipe.
+# ---------------------------------------------------------------------------
+def _analyze(text, profile=None):
+    fd, path = tempfile.mkstemp(suffix=".gcode")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return analyze_gcode(path, profile or PrinterProfile())
+    finally:
+        os.remove(path)
+
+
+def test_analyzer_reads_dense_and_dangerous_gcode():
+    a = _analyze("M83\nN10 G01X50Y50Z1F600\nG1X60E.5;Z-9\n")
+    check(a.extrude_moves == 1 and a.below_bed_moves == 0 and not a.issues,
+          "G01, unspaced and N-numbered words parse; comments are ignored",
+          str(a.issues))
+    for text, needle in (
+            ("G1 X50 Y50 Z-0.5 F600\n", "below the bed"),
+            ("G1X50Y50Z-.5F600\n", "below the bed"),
+            ("G1 X50 Y50 Znan F600\n", "non-finite"),
+            ("G1 X50 Y50 Z1 Finf\n", "non-finite"),
+            ("M109 S400\n", "Nozzle temperature"),
+            ("PRINT_START EXTRUDER=400 BED=60\n", "Nozzle temperature"),
+            ("M190 S200\n", "Bed temperature"),
+            ("G20\n", "G20"),
+            ("G2 X10 Y10 I1 J1\n", "arc move")):
+        issues = _analyze(text).issues
+        check(any(needle in i for i in issues),
+              "flagged: %r" % text.strip(), str(issues))
+        check(any(serve._classify_issue(i, True)[0] == "danger" for i in issues)
+              or needle == "arc move", "danger severity: %r" % text.strip())
+
+
+def test_analyzer_reads_disguised_m82():
+    for line in ("N5 M82", "M082", "m82*12"):
+        a = _analyze("M83\n%s\nG1 X50 Y50 Z1 F600\nG1 X60 E5 F600\n"
+                     "G1 X70 E5.3 F600\n" % line)
+        check(abs(a.filament_mm - 5.3) < 1e-6, "read as M82: %r" % line,
+              str(a.filament_mm))
+
+
+def test_analyzer_cross_section_and_wipe():
+    fat = "M83\nG1 X50 Y50 Z1 F600\nG1 X60 E4 F600\n"     # 0.96 mm^2
+    issues = _analyze(fat).issues
+    check(any("cross-section" in i and "printer.cfg" in i for i in issues),
+          "over 4*nozzle^2 on Klipper warns", str(issues))
+    check(not any("cross-section" in i for i in
+                  _analyze(fat, PrinterProfile(max_extrude_cross_section=5.0)).issues),
+          "a profile that allows it does not warn")
+    check(not any("cross-section" in i for i in
+                  _analyze(fat, PrinterProfile(firmware="marlin")).issues),
+          "Marlin has no such limit")
+    wipe = ("M83\nG1 X50 Y50 Z1 F600\nG1 X60 E.3\nG1 X58 E-0.6\n"
+            "G1 E0.6 F2400\n")
+    check(_analyze(wipe).blob_count == 0,
+          "the unretract after a wipe retract is not a blob")
+    thick = _analyze("M83\nG1 X50 Y50 Z1 F600\nG1 X60 E1 F600\n",
+                     PrinterProfile(filament_diameter=2.85))
+    check(abs(thick.max_flow - math.pi * 1.425 ** 2) < 1e-6,
+          "flow uses the profile's filament diameter", str(thick.max_flow))
+
+
 def main() -> int:
+    test_analyzer_reads_disguised_m82()
+    test_analyzer_reads_dense_and_dangerous_gcode()
+    test_analyzer_cross_section_and_wipe()
     test_append_extra_issues_unit()
     test_loop_fabric_zone_scope_reaches_report_text()
     test_loop_fabric_radius_speed_scope_reaches_report_text()

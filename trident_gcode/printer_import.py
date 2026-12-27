@@ -26,6 +26,8 @@ import os
 import re
 from dataclasses import dataclass, field, fields as dc_fields
 
+from .gcode_command import canonical_commands
+
 
 class PrinterImportError(Exception):
     """The file could not be parsed at all (undetectable format, or the
@@ -50,6 +52,36 @@ class RawConfig:
 
 
 _MAX_INPUT_BYTES = 2 * 1024 * 1024  # 2 MB; caller (serve.py) also enforces this on upload
+
+
+def _reject_nonfinite(token):
+    """json parse_constant hook: NaN/Infinity are never a machine limit."""
+    raise ValueError(f"non-finite number {token} is not allowed")
+
+
+def _load_json(text: str):
+    try:
+        return json.loads(text, parse_constant=_reject_nonfinite)
+    except ValueError as e:
+        raise PrinterImportError(f"invalid JSON: {e}")
+
+
+# A bed whose travel reaches this far into the negative is centre-origin, not a
+# corner-origin machine with a little purge or wipe room behind zero.
+_CENTRED_FRACTION = 0.25
+
+
+def _refuse_centred(lo: float, hi: float, source: str) -> None:
+    if lo < 0 and -lo > _CENTRED_FRACTION * (hi - lo):
+        raise PrinterImportError(
+            f"{source} runs from {lo:g} to {hi:g}: the origin is at the bed centre. "
+            f"This app only supports a front-left origin and will not guess how to "
+            f"shift the coordinates, so nothing was imported.")
+
+
+# A safe-area minimum at or below this is already covered by the validator's
+# default 5 mm inset.
+_DEFAULT_INSET = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +150,8 @@ def parse(text: str, filename: str = "") -> RawConfig:
     """
     if len(text.encode("utf-8", "replace")) > _MAX_INPUT_BYTES:
         raise PrinterImportError("config file exceeds the 2 MB import limit")
+    # A Windows editor's BOM would otherwise hide the first section or key.
+    text = text.lstrip("\ufeff")
 
     fmt = detect_format(text, filename)
     if fmt is None:
@@ -187,14 +221,15 @@ def _parse_polygon(raw: str) -> list[tuple[float, float]]:
     return pts
 
 
+# One limit covers both X and Y here, so the slower axis has to win.
+_XY_LIMITS = ("max_velocity", "max_accel")
+
+
 # ---------------------------------------------------------------------------
 # trident_json -- our own export, read straight through
 # ---------------------------------------------------------------------------
 def _parse_trident_json(text: str, filename: str) -> RawConfig:
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise PrinterImportError(f"invalid JSON: {e}")
+    data = _load_json(text)
     if not isinstance(data, dict):
         raise PrinterImportError("trident printer file must be a JSON object")
     profile_raw = data.get("profile")
@@ -217,10 +252,7 @@ def _parse_trident_json(text: str, filename: str) -> RawConfig:
 # orca_json -- OrcaSlicer / Bambu Studio machine profile
 # ---------------------------------------------------------------------------
 def _parse_orca_json(text: str, filename: str) -> RawConfig:
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise PrinterImportError(f"invalid JSON: {e}")
+    data = _load_json(text)
     if not isinstance(data, dict):
         raise PrinterImportError("orca/bambu machine profile must be a JSON object")
 
@@ -232,6 +264,10 @@ def _parse_orca_json(text: str, filename: str) -> RawConfig:
             return
         v = _num(data[raw_key])
         if v is not None:
+            # A NaN on either axis is kept so that the validator rejects it.
+            if field_name in _XY_LIMITS and field_name in fields \
+                    and not (v != v or fields[field_name].value > v):
+                return              # keep the slower of X and Y
             fields[field_name] = ParsedField(value=v, raw=json.dumps(data[raw_key]), key=raw_key)
 
     if "inherits" in data:
@@ -244,12 +280,17 @@ def _parse_orca_json(text: str, filename: str) -> RawConfig:
     if name:
         fields["name"] = ParsedField(value=name, raw=str(name), key="name/printer_model")
 
-    area = _scalar(data.get("printable_area"))
+    # Shipped Orca profiles list one "XxY" corner per element.
+    area = data.get("printable_area")
+    if isinstance(area, list):
+        area = ",".join(str(a) for a in area)
     if isinstance(area, str) and area:
         pts = _parse_polygon(area)
         if pts:
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
+            _refuse_centred(min(xs), max(xs), "printable_area X")
+            _refuse_centred(min(ys), max(ys), "printable_area Y")
             fields["bed_size_x"] = ParsedField(value=max(xs), raw=area, key="printable_area")
             fields["bed_size_y"] = ParsedField(value=max(ys), raw=area, key="printable_area")
             fields["print_min_x"] = ParsedField(value=min(xs), raw=area, key="printable_area")
@@ -259,8 +300,10 @@ def _parse_orca_json(text: str, filename: str) -> RawConfig:
 
     put_num("z_max", "printable_height")
     put_num("max_velocity", "machine_max_speed_x")
+    put_num("max_velocity", "machine_max_speed_y")
     put_num("max_z_velocity", "machine_max_speed_z")
     put_num("max_accel", "machine_max_acceleration_x")
+    put_num("max_accel", "machine_max_acceleration_y")
     put_num("max_z_accel", "machine_max_acceleration_z")
     put_num("nozzle_diameter", "nozzle_diameter")
 
@@ -329,10 +372,7 @@ _CURA_SENTINEL = 1e6
 
 
 def _parse_cura_def_json(text: str, filename: str) -> RawConfig:
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise PrinterImportError(f"invalid JSON: {e}")
+    data = _load_json(text)
     if not isinstance(data, dict):
         raise PrinterImportError("cura printer definition must be a JSON object")
 
@@ -392,6 +432,19 @@ def _parse_cura_def_json(text: str, filename: str) -> RawConfig:
             fields[field_name] = ParsedField(value=val, raw=raw, key=f"overrides.{key}")
             return
 
+    def put_slower(field_name: str, x_key: str, y_key: str, *fallback: str):
+        found = []
+        for key in (x_key, y_key):
+            put_num(field_name, key)
+            if field_name in fields:
+                found.append(fields.pop(field_name))
+        if found:
+            # NaN sorts first so that the validator sees and rejects it.
+            fields[field_name] = min(
+                found, key=lambda pf: pf.value if pf.value == pf.value else float("-inf"))
+        else:
+            put_num(field_name, *fallback)
+
     def put_str(field_name: str, key: str):
         got = get(key)
         if got is None:
@@ -415,8 +468,9 @@ def _parse_cura_def_json(text: str, filename: str) -> RawConfig:
     put_num("bed_size_x", "machine_width")
     put_num("bed_size_y", "machine_depth")
     put_num("z_max", "machine_height")
-    put_num("max_velocity", "machine_max_feedrate_x")
-    put_num("max_accel", "machine_max_acceleration_x", "machine_acceleration")
+    put_slower("max_velocity", "machine_max_feedrate_x", "machine_max_feedrate_y")
+    put_slower("max_accel", "machine_max_acceleration_x", "machine_max_acceleration_y",
+               "machine_acceleration")
     put_num("nozzle_diameter", "machine_nozzle_size")
     put_num("filament_diameter", "material_diameter")
 
@@ -459,26 +513,18 @@ def _parse_cura_def_json(text: str, filename: str) -> RawConfig:
     put_num("max_z_accel", "machine_max_acceleration_z")
 
     # --- center-origin machines -------------------------------------------
-    # machine_center_is_zero means the origin sits at the bed centre (deltas
-    # and some custom kinematics), so the printable range is -w/2..+w/2. This
-    # app assumes a front-left origin and the validator requires
-    # print_min >= 0, so we do NOT attempt to translate the coordinates here
-    # -- silently mangling a centred bed into a corner-origin one would be
-    # worse than saying nothing. Leave print_min/print_max unset (the
-    # validator's 5mm-inset default takes over) and flag it loudly.
+    # The origin sits at the bed centre, so the printable range is -w/2..+w/2.
+    # This app assumes a front-left origin: the default inset would send the
+    # toolhead far off such a bed, and translating coordinates would be a guess.
     center_got = get("machine_center_is_zero")
-    is_center_zero = False
     if center_got is not None:
         cv = center_got[0]
-        is_center_zero = (cv.strip().lower() in ("true", "1", "yes")
-                           if isinstance(cv, str) else bool(cv))
-    if is_center_zero:
-        notes.append(
-            "machine_center_is_zero is true (origin at bed centre); this "
-            "app assumes a front-left origin and does not support a centred "
-            "safe area automatically - the safe print area was left at the "
-            "default inset, set it by hand to match your machine's real "
-            "usable area.")
+        if (cv.strip().lower() in ("true", "1", "yes")
+                if isinstance(cv, str) else bool(cv)):
+            raise PrinterImportError(
+                "machine_center_is_zero is true: the origin is at the bed centre. "
+                "This app only supports a front-left origin and will not guess how "
+                "to shift the coordinates, so nothing was imported.")
 
     # --- G-code -----------------------------------------------------------
     put_str("start_gcode", "machine_start_gcode")
@@ -515,7 +561,7 @@ def _parse_prusa_ini(text: str, filename: str) -> RawConfig:
         if "=" not in line:
             continue
         key, _, val = line.partition("=")
-        kv[key.strip()] = val.strip()
+        kv[key.strip().lower()] = val.strip()
 
     if not kv:
         raise PrinterImportError("prusa/superslicer ini has no 'key = value' lines")
@@ -536,6 +582,13 @@ def _parse_prusa_ini(text: str, filename: str) -> RawConfig:
             ys = [p[1] for p in pts]
             fields["bed_size_x"] = ParsedField(value=max(xs), raw=bed_shape, key="bed_shape")
             fields["bed_size_y"] = ParsedField(value=max(ys), raw=bed_shape, key="bed_shape")
+            for axis, vals in (("x", xs), ("y", ys)):
+                lo, hi = min(vals), max(vals)
+                _refuse_centred(lo, hi, f"bed_shape {axis.upper()}")
+                if lo > _DEFAULT_INSET:
+                    for end, value in (("min", lo), ("max", hi - _DEFAULT_INSET)):
+                        fields[f"print_{end}_{axis}"] = ParsedField(
+                            value=value, raw=bed_shape, key="bed_shape")
 
     def numfield(ini_key, field_name):
         if ini_key not in kv:
@@ -544,13 +597,20 @@ def _parse_prusa_ini(text: str, filename: str) -> RawConfig:
         # Prusa often stores "normal,silent" pairs (or per-extruder lists);
         # the first value is the one that matters for our single-limit model.
         first = raw.split(",")[0].strip()
+        if field_name in _XY_LIMITS and field_name in fields:
+            old = _num(fields[field_name].value)
+            new = _num(first)
+            if new is None or (old is not None and (old != old or old <= new)):
+                return              # keep the slower of X and Y
         fields[field_name] = ParsedField(value=first, raw=raw, key=ini_key)
 
     numfield("max_print_height", "z_max")
     numfield("machine_max_feedrate_z", "max_z_velocity")
     numfield("machine_max_acceleration_z", "max_z_accel")
     numfield("machine_max_feedrate_x", "max_velocity")
+    numfield("machine_max_feedrate_y", "max_velocity")
     numfield("machine_max_acceleration_x", "max_accel")
+    numfield("machine_max_acceleration_y", "max_accel")
     numfield("nozzle_diameter", "nozzle_diameter")
 
     if "start_gcode" in kv:
@@ -654,7 +714,10 @@ def _parse_klipper_sections(text: str) -> dict[str, dict[str, str]]:
             # the previous section or discarded.
             name = _section_header(stripped)
             if name is not None:
-                current = name
+                # Lower-case the section type (not a macro's name), so a
+                # "[Printer]" still has its limits read.
+                kind, sep, rest = name.partition(" ")
+                current = kind.lower() + sep + rest
                 sections.setdefault(current, {})
                 current_key = None
                 continue
@@ -667,7 +730,7 @@ def _parse_klipper_sections(text: str) -> dict[str, dict[str, str]]:
         if not candidates:
             continue
         idx = min(candidates)
-        key = stripped[:idx].strip()
+        key = stripped[:idx].strip().lower()     # as configparser does
         val = _strip_inline_comment(stripped[idx + 1:])
         sections[current][key] = val
         current_key = key
@@ -723,6 +786,13 @@ def _find_macro(sections: dict[str, dict[str, str]], names: tuple[str, ...]):
     return None, None
 
 
+def _macro_code(body: str) -> str:
+    """A macro body with its comments removed, so that a commented-out line is
+    never read as something the macro does."""
+    body = re.sub(r'\{#.*?#\}', " ", body, flags=re.DOTALL)
+    return "\n".join(re.split(r';|(?:^|\s)#', line)[0] for line in body.splitlines())
+
+
 def _first_param(body: str, names: tuple[str, ...]) -> str | None:
     """First of ``names`` that appears as ``params.NAME`` in the macro body."""
     for n in names:
@@ -767,6 +837,18 @@ def _parse_klipper_cfg(text: str, filename: str) -> RawConfig:
     if "position_min" in sz:
         put("z_min", sz["position_min"], sz["position_min"], "stepper_z.position_min")
 
+    # Travel limits: refuse a centred bed, and never let the safe area start
+    # below a positive position_min.
+    travel_min: dict[str, float] = {}
+    for axis, st in (("x", sx), ("y", sy)):
+        lo = _num(st.get("position_min"))
+        hi = _num(st.get("position_max"))
+        if lo is None or hi is None:
+            continue
+        _refuse_centred(lo, hi, f"stepper_{axis} travel")
+        if lo > 0:
+            travel_min[axis] = lo
+
     bm = sect("bed_mesh")
     if "mesh_min" in bm and "mesh_max" in bm:
         lo = _parse_pair(bm["mesh_min"])
@@ -776,6 +858,17 @@ def _parse_klipper_cfg(text: str, filename: str) -> RawConfig:
             put("print_min_y", lo[1], bm["mesh_min"], "bed_mesh.mesh_min")
             put("print_max_x", hi[0], bm["mesh_max"], "bed_mesh.mesh_max")
             put("print_max_y", hi[1], bm["mesh_max"], "bed_mesh.mesh_max")
+
+    for axis, lo in travel_min.items():
+        key = f"stepper_{axis}.position_min"
+        lo_field, hi_field = f"print_min_{axis}", f"print_max_{axis}"
+        if lo_field in fields:
+            if fields[lo_field].value < lo:
+                put(lo_field, lo, f"{lo:g}", key)
+        elif lo > _DEFAULT_INSET:
+            hi = _num(sect(f"stepper_{axis}")["position_max"])
+            put(lo_field, lo, f"{lo:g}", key)
+            put(hi_field, hi - _DEFAULT_INSET, f"{hi:g}", key)
 
     pr = sect("printer")
     for cfg_key, field_name in (
@@ -819,10 +912,21 @@ def _parse_klipper_cfg(text: str, filename: str) -> RawConfig:
     start_key, start_sect = _find_macro(sections, ("PRINT_START", "START_PRINT"))
     if start_sect is not None:
         body = start_sect.get("gcode", "")
+        code = _macro_code(body)
+        heads = {head for head, _args in canonical_commands(code)}
+        if "G28" not in heads:
+            notes.append(
+                f"macro {start_key} has no G28 of its own - confirm that it homes "
+                f"the printer (for example through another macro) before printing.")
+        if "M82" in heads:
+            notes.append(
+                f"macro {start_key} contains M82 (absolute extrusion); this generator "
+                f"emits relative E deltas, so make sure M83 is in force when the "
+                f"macro returns.")
         nozzle_param = _first_param(
-            body, ("EXTRUDER", "EXTRUDER_TEMP", "HOTEND", "HOTEND_TEMP", "TOOL_TEMP", "NOZZLE_TEMP"))
-        bed_param = _first_param(body, ("BED", "BED_TEMP", "BEDTEMP"))
-        material_param = _first_param(body, ("MATERIAL", "FILAMENT_TYPE", "FILAMENT"))
+            code, ("EXTRUDER", "EXTRUDER_TEMP", "HOTEND", "HOTEND_TEMP", "TOOL_TEMP", "NOZZLE_TEMP"))
+        bed_param = _first_param(code, ("BED", "BED_TEMP", "BEDTEMP"))
+        material_param = _first_param(code, ("MATERIAL", "FILAMENT_TYPE", "FILAMENT"))
 
         if nozzle_param or bed_param:
             # The macro looks like a standard templated call -- synthesize

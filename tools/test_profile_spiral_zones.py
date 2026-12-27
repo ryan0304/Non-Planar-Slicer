@@ -15,6 +15,7 @@ check_regression.py cannot (no existing reference passes zones=...).
 """
 from __future__ import annotations
 
+import math
 import re
 import sys
 from pathlib import Path
@@ -23,8 +24,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from trident_gcode.gcode import GcodeWriter
+from trident_gcode.generators.continuous_spiral import build_continuous_spiral
 from trident_gcode.generators.profile_spiral import build_profile_spiral
-from trident_gcode.paths import ZoneOverride, circle
+from trident_gcode.paths import SpiralSpec, ZoneOverride, circle, spiral_path, star
+from trident_gcode.point_edit import FFDSpec
 from trident_gcode.profile import PrinterProfile
 from trident_gcode.profile_stack import stack_from_shape
 
@@ -213,9 +216,12 @@ def test_xy_twist_zone_matches_predicted_rotation():
                                    math.cos(zoned_theta - base_theta))
         predicted_extra = ((zone.xy_twist_turns - 0.0)
                            * zone_twist_integral(zone, t))
+        # POSITIVE: spiral_path() samples shape(theta - twist), so the shape
+        # itself turns by +twist. This test once predicted the negative angle
+        # and so locked in a mirrored twist on every profile-spiral wall.
         predicted_delta = math.atan2(
-            math.sin(-predicted_extra * 2.0 * math.pi),
-            math.cos(-predicted_extra * 2.0 * math.pi))
+            math.sin(predicted_extra * 2.0 * math.pi),
+            math.cos(predicted_extra * 2.0 * math.pi))
         err = abs(math.atan2(math.sin(actual_delta - predicted_delta),
                               math.cos(actual_delta - predicted_delta)))
         worst_err = max(worst_err, err)
@@ -224,7 +230,7 @@ def test_xy_twist_zone_matches_predicted_rotation():
     # atan2 noise at this radius -- real, not a bug in the rotation math.
     check(worst_err < 1e-4,
           "xy_twist zone: actual point rotation at each sampled ring matches "
-          "-zone_twist_integral(zone, t) * 2*pi exactly (same convention "
+          "+zone_twist_integral(zone, t) * 2*pi exactly (same convention "
           "spiral_path() uses)", f"worst angular error {worst_err} rad")
 
 
@@ -249,7 +255,165 @@ def test_unknown_zone_pattern_raises():
               str(e))
 
 
+# ---------------------------------------------------------------------------
+# Twist: a profile-spiral wall must match spiral_path() for the same design.
+# ---------------------------------------------------------------------------
+def _both_walls(shape, **kw):
+    """(profile-spiral points, spiral_path points), both centred on (0, 0)."""
+    n, lh, height = 240, 0.3, 12.0
+    contours = stack_from_shape(shape, 20.0, height, lh, n)
+    writer = GcodeWriter(profile=PrinterProfile(), layer_height=lh)
+    build_profile_spiral(writer, contours,
+                         [i * lh for i in range(len(contours))],
+                         points_per_turn=n, **kw)
+    cx, cy = PrinterProfile().bed_center
+    body = writer.text().split("wall spiral", 1)[1]
+    wall = [(float(x) - cx, float(y) - cy) for x, y in re.findall(
+        r"^G1 X(\S+) Y(\S+) Z\S+ E[0-9]", body, re.M)]
+    ref = spiral_path(SpiralSpec(base_radius=20.0, height=height,
+                                 layer_height=lh, points_per_turn=n, **kw), shape)
+    return wall, [(p.x, p.y) for p in ref]
+
+
+def test_twist_turns_the_same_way_as_spiral_path():
+    def lobe(points, ring):
+        x, y = max(points[ring * 240:ring * 240 + 240], key=lambda p: math.hypot(*p))
+        return (math.degrees(math.atan2(y, x)) + 45.0) % 90.0 - 45.0
+    for label, kw in (("plain", dict(xy_twist_turns=0.05)),
+                      ("zone", dict(zones=[ZoneOverride(t_lo=0.2, t_hi=0.6,
+                                    blend=0.05, xy_twist_turns=0.1)]))):
+        wall, ref = _both_walls(star(20.0, 4, 0.35), **kw)
+        for ring in (10, 25, 38):
+            check(abs(lobe(wall, ring) - lobe(ref, ring)) < 1.6,
+                  "%s twist: lobe angle matches spiral_path at turn %d" % (label, ring),
+                  "%.1f vs %.1f" % (lobe(wall, ring), lobe(ref, ring)))
+
+
+def test_texture_keeps_its_depth_under_twist():
+    wall, ref = _both_walls(circle(20.0), xy_twist_turns=0.25,
+                            r_pattern="pleats", r_amp=2.0)
+    for ring in (10, 25, 38):
+        a = [math.hypot(*p) for p in wall[ring * 240:ring * 240 + 240]]
+        b = [math.hypot(*p) for p in ref[ring * 240:ring * 240 + 240]]
+        check(abs(min(a) - min(b)) < 0.1 and abs(max(a) - max(b)) < 0.1,
+              "twisted texture depth matches spiral_path at turn %d" % ring,
+              "%.2f-%.2f vs %.2f-%.2f" % (min(a), max(a), min(b), max(b)))
+
+
+# ---------------------------------------------------------------------------
+# No turn may sink into the one below (judged from the emitted G-code text).
+# ---------------------------------------------------------------------------
+_FLOOR_PPT = 240
+_FLOOR_LH = 0.3
+
+
+def _wall_z(text: str, start: str) -> list[float]:
+    body = text.split(start, 1)[1]
+    return [float(z) for z in re.findall(
+        r"^G1 X\S+ Y\S+ Z(\S+) E[0-9]", body, re.M)]
+
+
+def _sink(z: list[float], upto: int | None = None) -> float:
+    """Worst shortfall (mm) below z(i-ppt) + 0.4*layer_height."""
+    n = len(z) if upto is None else upto
+    return max(z[i - _FLOOR_PPT] + 0.4 * _FLOOR_LH - z[i]
+               for i in range(_FLOOR_PPT, n))
+
+
+def _spiral(amp=None, base_layers=0, printer=None, start="wall spiral",
+            **spec_kw):
+    profile = printer or PrinterProfile()
+    writer = GcodeWriter(profile=profile, layer_height=_FLOOR_LH)
+    kw = dict(base_radius=30.0, height=12.0, layer_height=_FLOOR_LH,
+              z_waves=4)
+    if amp is not None:
+        kw.update(z_amp=1.0, z_amp_ramp=0.0, z_amp_envelope=lambda t: amp(t))
+    edits = {k: spec_kw.pop(k) for k in list(spec_kw) if k.startswith("point_")}
+    kw.update(spec_kw)
+    report = build_continuous_spiral(writer, SpiralSpec(**kw),
+                                     base_layers=base_layers, **edits)
+    if not base_layers:
+        start = "move to spiral start"
+    return report, writer, _wall_z(writer.text(), start)
+
+
+def test_wave_never_goes_below_the_base_top():
+    top = _FLOOR_LH * 2                  # second base disk, squish 1.0
+    report, writer, z = _spiral(amp=lambda t: 0.5, base_layers=2)
+    check(min(z) >= top - 1e-4, "wall never below the base top it stands on",
+          "min Z %.3f, base top %.3f" % (min(z), top))
+    check(_sink(z) <= 2e-4, "flat full-amplitude wave keeps the turn floor",
+          "sinks %.3f" % _sink(z))
+    check(writer.z_floor_events > 0 and report["z_floor_events"] > 0,
+          "raising the wall is counted")
+
+
+def test_z_twist_never_sinks_into_the_previous_turn():
+    from trident_gcode.profile import PRINTER_PROFILES
+    amp = lambda t: 4.0 * min(1.0, t / 0.3)
+    _r, _w, z = _spiral(amp=amp, printer=PRINTER_PROFILES["bambu_a1"],
+                        height=30.0, z_waves=2, z_twist_turns=2.0)
+    check(_sink(z) <= 2e-4, "rotating 4mm wave keeps the turn floor",
+          "sinks %.3f" % _sink(z))
+
+
+def test_point_ffd_is_capped_and_floored():
+    cage = [[[0.0, 0.0, 4.0 if j % 2 else -4.0] for j in range(6)]
+            for _ in range(4)]
+    report, _w, z = _spiral(base_layers=4, height=20.0,
+                            point_ffd=FFDSpec(cage=cage, strength=2.0))
+    check(min(z) >= 4 * _FLOOR_LH - 1e-4, "point FFD never dips into the base",
+          "min Z %.3f" % min(z))
+    check(_sink(z) <= 2e-4, "point FFD keeps the turn floor",
+          "sinks %.3f" % _sink(z))
+    check(max(z) <= 4 * _FLOOR_LH + 20.0 + PrinterProfile().z_amp_max + 1e-3,
+          "FFD |dz| is capped at z_amp_max", "max Z %.3f" % max(z))
+    check(abs(report["top_z_mm"] - max(z)) < 0.01 + 1e-9,
+          "reported top Z matches the floored wall",
+          "%s vs %.3f" % (report["top_z_mm"], max(z)))
+
+
+def test_wave_below_the_bed_is_still_refused():
+    try:
+        _spiral(amp=lambda t: 0.95)
+        refused = False
+    except ValueError as e:
+        refused = "floor" in str(e)
+    check(refused, "a wall asked to go under the bed plate is refused, not floored")
+
+
+def test_floor_is_a_noop_on_an_ordinary_design():
+    report, writer, _z = _spiral(height=20.0, z_amp=0.8)
+    check(writer.z_floor_events == 0 and report["z_floor_events"] == 0,
+          "default waves are not touched by the floor",
+          str(writer.z_floor_events))
+
+
+def test_profile_spiral_wall_obeys_the_floor_on_a_base():
+    contours = stack_from_shape(circle(30.0), 30.0, 12.0, _FLOOR_LH, _FLOOR_PPT)
+    heights = [i * _FLOOR_LH for i in range(len(contours))]
+    writer = GcodeWriter(profile=PrinterProfile(), layer_height=_FLOOR_LH)
+    build_profile_spiral(writer, contours, heights, points_per_turn=_FLOOR_PPT,
+                         z_amp=0.5, z_amp_ramp=0.0, base_layers=2)
+    z = _wall_z(writer.text(), "wall spiral")
+    lead_out = len(z) - _FLOOR_PPT
+    check(min(z) >= 2 * _FLOOR_LH - 1e-4, "profile wall never below its base top",
+          "min Z %.3f" % min(z))
+    check(_sink(z, lead_out) <= 2e-4, "profile wall keeps the turn floor",
+          "sinks %.3f" % _sink(z, lead_out))
+    check(all(z[i] >= z[i - _FLOOR_PPT] - 1e-4 for i in range(lead_out, len(z))),
+          "flat lead-out turn is never below the turn underneath")
+
+
 def main() -> int:
+    test_twist_turns_the_same_way_as_spiral_path()
+    test_texture_keeps_its_depth_under_twist()
+    test_wave_never_goes_below_the_base_top()
+    test_z_twist_never_sinks_into_the_previous_turn()
+    test_point_ffd_is_capped_and_floored()
+    test_wave_below_the_bed_is_still_refused()
+    test_floor_is_a_noop_on_an_ordinary_design()
+    test_profile_spiral_wall_obeys_the_floor_on_a_base()
     test_no_zones_is_unchanged()
     test_texture_zone_contained_to_its_band()
     test_zone_texture_active_with_no_global_pattern()

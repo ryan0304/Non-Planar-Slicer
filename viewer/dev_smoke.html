@@ -2001,6 +2001,484 @@
             + 'pinned by a test', false, 'not exposed');
     }
 
+    // ---- "what the screen shows is what gets sent" (viewer audit) ----------
+    // Each pair is the fix plus its must-not-fire twin. Mesh storage is stubbed
+    // out for the duration: running this in a real profile must not overwrite
+    // or delete the visitor's stored STL.
+    {
+      const d$ = id => w.document.getElementById(id);
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const until = async (fn, ms = 8000) => {
+        for (let t = 0; t < ms; t += 50) { if (fn()) return true; await wait(50); }
+        return false;
+      };
+      const shown = id => !!d$(id) && d$(id).style.display !== 'none';
+      const click = id => d$(id).click();
+      const setVal = (id, v) => {
+        const e = d$(id); e.value = v;
+        e.dispatchEvent(new w.Event('input', { bubbles: true }));
+        e.dispatchEvent(new w.Event('change', { bubbles: true }));
+      };
+      const body = () => { try { return w.__designSnapshot(); } catch (e) { return { error: e.message }; } };
+      const stored = () => JSON.parse(w.localStorage.getItem('design-state') || 'null');
+      const alerts = [];
+      const realAlert = w.alert, realFetch = w.fetch;
+      w.alert = m => alerts.push(String(m));
+      w.indexedDB.open = () => { throw new Error('stubbed by dev_smoke'); };
+      const printerBefore = body().printer || 'trident';
+      const savedDesign = stored();
+
+      async function load(doc) {
+        const text = typeof doc === 'string' ? doc : JSON.stringify(doc);
+        const dt = new w.DataTransfer();
+        dt.items.add(new w.File([text], 't.trident'));
+        const input = d$('load-design-file');
+        input.files = dt.files;
+        input.dispatchEvent(new w.Event('change', { bubbles: true }));
+        await wait(350);
+      }
+      const label = () => d$('filament-combo-label').textContent;
+      w.__testSelectPrinter('trident');
+
+      try {
+      // -- V1: the filament control follows the design --
+      await load({ filament: 'abs' });
+      check('V1 loading an ABS design shows ABS and sends ABS',
+            label() === 'ABS' && body().filament === 'abs', label() + ' / ' + body().filament);
+      click('undo-btn'); await wait(300);
+      check('V1 undo moves the filament label with the request',
+            label().toLowerCase() === body().filament, label() + ' / ' + body().filament);
+      await load({ filament: 'custom_devsmoke_missing' });
+      const miss = body();
+      check('V1 a custom filament this browser lacks is announced, never sent as PLA',
+            shown('filament-notice') && /devsmoke_missing/.test(label()) && /not saved/.test(miss.error || ''),
+            label() + ' / ' + JSON.stringify(miss.error || miss.filament));
+      let posts = 0;
+      w.fetch = function (u) { if (/api\/(generate|export_stl)/.test(String(u))) posts++; return realFetch.apply(w, arguments); };
+      d$('gen-status').textContent = '';
+      click('gen-btn'); await wait(300);
+      check('V6 Generate says why it cannot build a request, and sends none',
+            posts === 0 && /not saved/.test(d$('gen-status').textContent),
+            posts + ' posts: ' + d$('gen-status').textContent);
+      w.fetch = realFetch;
+      await load({ filament: 'pla' });
+      check('V1 (must not fire) a built-in filament shows no notice and builds',
+            !shown('filament-notice') && body().filament === 'pla', String(body().filament));
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: V1: the filament control follows the design', false, e.message);
+      }
+
+      try {
+      // -- V6: bad files and bad values --
+      await load({ zone_overrides: [null], cage: 'x', amp_profile: Array(300).fill([0.5, 0.1]) });
+      check('V6 bad zones, cage and an over-long curve are replaced and reported, not crashed on',
+            alerts.length === 0 && !body().error && !body().cage && body().amp_profile.length <= 256 &&
+            shown('design-notice'), alerts.join(';') + ' ' + JSON.stringify(body().error));
+      await load({ filament: 'My "PLA"' });
+      check('V6 a quote inside a filament name does not throw', label().indexOf('My "PLA"') !== -1, label());
+      await load({ filament: 'pla', zone_overrides: [{ enabled: true, t_lo: 0.2, t_hi: 0.6,
+            blend: 0.02, pattern: '', pattern_amp: null, pattern_twist: 500, xy_twist: -500, color_idx: 0 }] });
+      const z = (body().zone_overrides || [{}])[0];
+      check('V6 zone twists are limited to what the server accepts',
+            z.pattern_twist === 6 && z.xy_twist === -6, JSON.stringify(z));
+      alerts.length = 0;
+      await load('[]');
+      await load({ format: 'trident-design', format_version: 1, design: [] });
+      check('V6 "[]" and design:[] are errors, not silent no-ops', alerts.length === 2, alerts.join(' | '));
+      await load({ zone_overrides: [] });
+      click('gen-btn'); await until(() => !d$('gen-btn').disabled, 20000);
+      alerts.length = 0;
+      const beforeRound = JSON.stringify(stored());
+      await load(stored());
+      check('V6 (must not fire) a valid design round-trips unchanged and without a notice',
+            JSON.stringify(stored()) === beforeRound && !shown('design-notice') && alerts.length === 0,
+            (d$('design-notice') || {}).textContent);
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: V6: bad files and bad values', false, e.message);
+      }
+
+      try {
+      // A stored bad design must recover on reload. A second copy of the page.
+      async function reloadWith(state) {
+        w.localStorage.setItem('design-state', state);
+        const f = document.createElement('iframe');
+        f.style.cssText = 'position:fixed;left:-3000px;width:1200px;height:800px';
+        f.src = 'index.html';
+        document.body.appendChild(f);
+        const ok = await until(() => {
+          try { return !!f.contentWindow.__designSnapshot && !!f.contentWindow.__hist; }
+          catch (e) { return false; }
+        }, 15000);
+        let res = null;
+        if (ok) { await wait(600); try { res = f.contentWindow.__designSnapshot(); } catch (e) { res = { error: e.message }; } }
+        f.remove();
+        return res;
+      }
+      let re = await reloadWith(JSON.stringify({ zone_overrides: [null], cage: 'x', radius: 'big' }));
+      check('V6 an already-stored bad design recovers on reload', !!re && !re.error && re.radius === 32,
+            JSON.stringify(re && (re.error || re.radius)));
+      re = await reloadWith(JSON.stringify({ radius: 25 }));
+      check('V6 (must not fire) a good stored design is resumed as it is', !!re && re.radius === 25,
+            JSON.stringify(re && re.radius));
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: A stored bad design must recover on reload. A second copy of', false, e.message);
+      }
+
+      try {
+      // -- V9: a load applies the loaded printer's limits, then checks numbers --
+      w.__testSelectPrinter('trident');
+      setVal('d-height', 60);
+      await load({ printer: 'bambu_a1', loop_up: 1.6, loop_row: 1.3, height: 120, mesh_base_blend_height: 100 });
+      check('V9 values valid on the loaded printer and height survive the load',
+            stored().loop_up === 1.6 && stored().loop_row === 1.3 && stored().mesh_base_blend_height === 100,
+            JSON.stringify([stored().loop_up, stored().loop_row, stored().mesh_base_blend_height]));
+      check('V9 the machine summary follows the loaded printer',
+            /256x256/.test(d$('mb-summary').textContent), d$('mb-summary').textContent);
+      await load({ printer: 'custom_devsmoke_nowhere' });
+      check('V9 an unknown printer is announced and never shown with another\'s limits',
+            body().printer === 'bambu_a1' && /Bambu/.test(d$('printer-combo-label').textContent) &&
+            shown('design-notice'), body().printer + ' / ' + d$('printer-combo-label').textContent);
+      await load({ printer: 'trident', loop_up: 0.9, loop_row: 0.6, height: 60, mesh_base_blend_height: 0 });
+      check('V9 (must not fire) values inside the limits are not changed and nothing is announced',
+            stored().loop_up === 0.9 && !shown('design-notice'), (d$('design-notice') || {}).textContent);
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: V9: a load applies the loaded printers limits, then checks ', false, e.message);
+      }
+
+      try {
+      // -- V10: the draft draws what the server will do --
+      // start from a buildable design, whatever the sections above left behind
+      await load({ filament: 'pla', printer: 'trident', cage: null, zone_overrides: [] });
+      function radii(patch, spec) {
+        const d = Object.assign(body(), { shape: 'circle', radius: 30, height: 12, layer_height: 0.3,
+          z_waves: 0, pattern: '', radius_profile: [[0, 1], [1, 1]], cage: null }, patch);
+        const p = w.generatePreview(d, spec || { base_layers: 0, brim: 0 });
+        let mn = 1e9, mx = 0, sum = 0;
+        for (let i = 0; i < p.length; i += 3) {
+          const r = Math.hypot(p[i], p[i + 2]); mn = Math.min(mn, r); mx = Math.max(mx, r); sum += r;
+        }
+        return { mn, mx, mean: sum * 3 / p.length };
+      }
+      let r = radii({ shape: 'star', star_points: 5, star_depth: 0 });
+      check('V10 star depth 0 draws a circle', near(r.mn, 30, 0.01), 'min ' + r.mn);
+      r = radii({ shape: 'star', star_points: 5, star_depth: 0.3 });
+      check('V10 (must not fire) star depth 0.3 still draws a star', r.mn < 28, 'min ' + r.mn);
+      r = radii({ pattern: 'ripple', pattern_amp: 0 });
+      check('V10 texture depth 0 draws no texture', near(r.mx, 30, 0.01), 'max ' + r.mx);
+      r = radii({ pattern: 'hwave', pattern_amp: 2, pattern_bands: 0 });
+      check('V10 0 texture bands draws no bands', near(r.mx, 30, 0.01) && near(r.mn, 30, 0.01), r.mn + '..' + r.mx);
+      r = radii({ pattern: 'hwave', pattern_amp: 2, pattern_bands: 6 });
+      check('V10 (must not fire) 6 bands still draws them', r.mx > 31, 'max ' + r.mx);
+      check('V10 fade in 0 differs from the 0.10 default',
+            Math.abs(radii({ pattern: 'vwave', pattern_amp: 2, pattern_fade_in: 0 }).mean -
+                     radii({ pattern: 'vwave', pattern_amp: 2, pattern_fade_in: 0.1 }).mean) > 1e-5, 'same');
+      check('V10 fades are limited to 0.5 like the server',
+            d$('d-pfadein').max === '0.5' && d$('d-pfadeout').max === '0.5', d$('d-pfadein').max);
+      r = radii({ cage: [[9, 9, 9], [9, 9, 9]] });
+      check('V10 the draft cage is clamped to 1.5 like the server', near(r.mx, 45, 0.01), 'max ' + r.mx);
+      const fabricZ = n => {
+        const d = Object.assign(body(), { pattern: 'loops', nozzle: n, height: 12, loop_row: 0.6,
+          loop_up: 0.9, loop_per_turn: 20 });
+        const p = w.generatePreview(d, { loop_fabric: true });
+        let mx = 0; for (let i = 1; i < p.length; i += 3) mx = Math.max(mx, p[i]);
+        return mx;
+      };
+      check('V10 the draft reads the nozzle menu\'s string as a number',
+            fabricZ('0.6') === fabricZ(0.6) && fabricZ('0.6') !== fabricZ(0.4),
+            [fabricZ('0.4'), fabricZ('0.6')].join(' '));
+      const realContour = w.getMeshTopContour, realStack = w.getMeshContourStack;
+      w.getMeshTopContour = () => ({ achievedBaseHeightMm: 3, ring: null });
+      const push = { point_radial_push_enable: true, point_radial_push_amp: 5, hybrid_base_height: 0 };
+      check('V10 no point edits drawn over a planar base',
+            near(radii(push, { mesh_base_active: true }).mx, 30, 0.01) &&
+            near(radii(push, { hybrid_base: true }).mx, 30, 0.01), 'edited');
+      check('V10 (must not fire) point edits are still drawn without a base',
+            near(radii(push).mx, 35, 0.05), 'max ' + radii(push).mx);
+      const ring = [Array.from({ length: 120 }, (_, k) => [30 * Math.cos(k * Math.PI / 60), 30 * Math.sin(k * Math.PI / 60)])];
+      w.getMeshContourStack = () => ({ heightMm: 12, rings: ring });
+      const zoned = { zone_overrides: [{ enabled: true, t_lo: 0.1, t_hi: 0.9, blend: 0, pattern: 'hwave', pattern_amp: 4 }] };
+      check('V10 no zone overrides drawn in Wrap around mode',
+            near(radii(zoned, { mesh_texture_active: true }).mx, 30, 0.05), 'zoned');
+      check('V10 (must not fire) zones are still drawn on the parametric wall', radii(zoned).mx > 32, 'flat');
+      w.getMeshTopContour = realContour; w.getMeshContourStack = realStack;
+      setVal('d-hybrid-height', 5); await wait(50);
+      check('V10 a hybrid base the draft cannot draw is stated in the panel', shown('hybrid-preview-note'), 'hidden');
+      setVal('d-hybrid-height', 0); await wait(50);
+      check('V10 (must not fire) no note without a hybrid base', !shown('hybrid-preview-note'), 'shown');
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: V10: the draft draws what the server will do', false, e.message);
+      }
+
+      try {
+      // -- V11 --
+      setVal('d-height', 20); setVal('d-lwoverride', 5); setVal('d-flh', 5);
+      check('V11 line width and first layer height stop at the server\'s limits',
+            body().line_width === 1.2 && body().first_layer_height === body().layer_height &&
+            d$('d-lwoverride').value === '1.2', JSON.stringify([body().line_width, body().first_layer_height]));
+      setVal('d-lwoverride', 0.5); setVal('d-flh', 0.2);
+      check('V11 (must not fire) values inside them are kept',
+            body().line_width === 0.5 && body().first_layer_height === 0.2,
+            JSON.stringify([body().line_width, body().first_layer_height]));
+      setVal('d-lwoverride', ''); setVal('d-flh', '');
+      check('V11 the file picker accepts .json', d$('load-design-file').accept.indexOf('.json') !== -1,
+            d$('load-design-file').accept);
+      const jit = w.document.querySelector('#d-loop-align option[value="jitter"]');
+      setVal('d-pattern', 'loops');
+      check('V11 Jitter cannot be chosen in loop fabric', jit.disabled, 'enabled');
+      setVal('d-pattern', '');
+      check('V11 (must not fire) Jitter is available otherwise', !jit.disabled, 'disabled');
+      const g = w.__guideShouldAutoOpen;
+      check('V11 the guide reopens after a first visit reloaded before closing it',
+            !!g && g(false, true, true, true) === true, 'no');
+      check('V11 (must not fire) not for a returning user, a seen guide, or a framed page',
+            !!g && !g(false, true, false, true) && !g(true, false, true, true) && !g(false, false, false, false), 'opened');
+      check('V11 the Z-wave help says waves are per turn', /each turn/.test(w.PARAM_HELP['d-waves'].desc),
+            w.PARAM_HELP['d-waves'].desc);
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: V11', false, e.message);
+      }
+
+      try {
+      // Outdated badge: generate for real, edit, undo back.
+      d$('gen-status').textContent = '';
+      click('gen-btn'); await until(() => d$('gen-btn').disabled, 1000);
+      await until(() => !d$('gen-btn').disabled, 30000); await wait(300);
+      w.setAppMode('design'); setVal('d-height', 25); await wait(100);
+      check('V11 (must not fire) an edit after generating marks the G-code outdated',
+            d$('stale-badge').style.display === 'block', d$('stale-badge').style.display);
+      click('undo-btn'); await wait(300);
+      check('V11 undoing back to the generated design clears the badge',
+            d$('stale-badge').style.display === 'none', d$('stale-badge').style.display);
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: Outdated badge: generate for real, edit, undo back.', false, e.message);
+      }
+
+      try {
+      // Measure rail vs navigation cube on a phone-sized screen.
+      const overlap = () => {
+        const a = d$('tool-rail').getBoundingClientRect(), b = d$('navcube').getBoundingClientRect();
+        return a.width > 0 && b.width > 0 && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      };
+      if (!d$('tool-rail').style.left) {
+        w.setAppMode('viewer');
+        const frameCss = frame.style.cssText;
+        frame.style.width = '390px'; frame.style.height = '844px';
+        await wait(500);
+        check('V11 at 390 px the Measure button does not cover the navigation cube',
+              d$('tool-rail').getBoundingClientRect().width > 0 && !overlap(), 'overlapping or hidden');
+        frame.style.cssText = frameCss; frame.style.width = '1366px';
+        await wait(500);
+        check('V11 (must not fire) on a desktop width the rail stays at the left edge',
+              d$('tool-rail').getBoundingClientRect().left - d$('tool-rail').parentNode.getBoundingClientRect().left < 20, 'moved');
+        frame.style.cssText = frameCss;
+        w.setAppMode('design');
+      }
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: Measure rail vs navigation cube on a phone-sized screen.', false, e.message);
+      }
+
+      try {
+      // -- V2: a mesh cleared while an upload is in flight stays cleared --
+      const cube = (() => {
+        const v = [[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[10,10,10],[0,10,10]];
+        const t = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]];
+        const buf = new ArrayBuffer(84 + 50 * t.length), dv = new DataView(buf);
+        dv.setUint32(80, t.length, true);
+        let o = 84;
+        for (const tri of t) { o += 12; for (const i of tri) for (const c of v[i]) { dv.setFloat32(o, c, true); o += 4; } o += 2; }
+        return buf;
+      })();
+      let release = [], hold = false, gens = [], expire = false;
+      const reply = o => new w.Response(typeof o === 'string' ? o : JSON.stringify(o));
+      w.fetch = function (u, o) {
+        u = String(u);
+        if (u.indexOf('upload_mesh') !== -1) {
+          const res = () => reply({ mesh_id: 'devsmoke', triangles: 12, height: 10, vase_check: null,
+                                    bounds: { min: [0,0,0], max: [10,10,10] } });
+          return hold ? new Promise(ok => release.push(() => ok(res()))) : Promise.resolve(res());
+        }
+        if (u.indexOf('api/generate') !== -1) {
+          gens.push(JSON.parse(o.body));
+          const msg = expire ? 'mesh_id not found' : 'stopped by dev_smoke';
+          expire = false;
+          return Promise.resolve(reply(JSON.stringify({ type: 'error', error: msg }) + '\n'));
+        }
+        return realFetch.apply(w, arguments);
+      };
+      const upload = () => {
+        const dt = new w.DataTransfer();
+        dt.items.add(new w.File([cube], 'cube.stl'));
+        const input = d$('load-design-file');
+        input.files = dt.files;
+        input.dispatchEvent(new w.Event('change', { bubbles: true }));
+      };
+      const meshSent = () => { const b = body(); return b.mesh_id || b.mesh_base_id || null; };
+      hold = true; upload();
+      await until(() => release.length === 1);
+      w.__clearMeshEverywhere(false);
+      release.shift()(); await wait(400);
+      check('V2 a mesh cleared during its upload is not adopted',
+            meshSent() === null && d$('mesh-info').style.display === 'none' && !shown('stl-status'),
+            meshSent() + ' / ' + d$('stl-status').textContent);
+      hold = false; upload(); await until(() => meshSent() !== null);
+      check('V2 (must not fire) an upload left alone is adopted', meshSent() === 'devsmoke', String(meshSent()));
+      click('mesh-mode-texture'); await wait(100);
+      check('V11 the zone scope note appears on switching to Wrap around', d$('zo-scope-note').style.display !== 'none', 'hidden');
+      const planar = d$('mesh-mode-planar');
+      if (!planar.disabled) {
+        planar.click(); await wait(100);
+        check('V11 (must not fire) and goes away on switching back', d$('zo-scope-note').style.display === 'none', 'shown');
+        click('mesh-mode-texture'); await wait(100);
+      }
+      gens = []; expire = true; click('gen-btn'); await wait(800);
+      check('V2 (must not fire) an expired mesh is re-sent and generated once more',
+            gens.length === 2 && gens[1].mesh_id === 'devsmoke', 'requests: ' + gens.length);
+      gens = []; expire = true; hold = true; release = []; click('gen-btn');
+      await until(() => release.length === 1);
+      w.__clearMeshEverywhere(false);
+      release.shift()(); await wait(500);
+      check('V2 a mesh cleared during the expired-mesh re-send is neither sent nor restored',
+            gens.length === 1 && meshSent() === null, 'requests: ' + gens.length + ', mesh ' + meshSent());
+      } catch (e) {
+        w.fetch = realFetch;
+        check('viewer audit section ran: V2: a mesh cleared while an upload is in flight stays cleare', false, e.message);
+      }
+
+      try {
+      // -- Draft preview vs the generator's floor, caps and hybrid heights --
+      w.fetch = realFetch;
+      await load({ filament: 'pla', printer: 'trident', cage: null, zone_overrides: [] });
+      await load({ printer: 'trident', shape: 'circle', radius: 30, height: 12, layer_height: 0.3, xy_twist: 0,
+        z_waves: 5, z_twist: 0, pattern: '', radius_profile: [[0, 1], [1, 1]], amp_profile: [[0, 0], [1, 0]],
+        hybrid_base_height: 0, point_ffd_enable: false, point_smooth_enable: false, point_radial_push_enable: false });
+      const base = body();
+      const PPT = 120;
+      const draft = (patch, spec) => {
+        const p = w.generatePreview(Object.assign({}, base, patch), spec || { base_layers: 0, brim: 0 });
+        const skip = w.__previewWallMeta ? w.__previewWallMeta.baseFloatCount : 0;
+        const pts = [];
+        for (let i = skip; i < p.length; i += 6) pts.push([p[i], -p[i + 2], p[i + 1]]);
+        pts.push([p[p.length - 3], -p[p.length - 1], p[p.length - 2]]);
+        return pts;
+      };
+      const minGap = pts => {
+        let g = 1e9;
+        for (let i = PPT; i < pts.length; i++) g = Math.min(g, pts[i][2] - pts[i - PPT][2]);
+        return g;
+      };
+      w.setPreviewAmpMax(4);
+      let pts = draft({ amp_profile: [[0, 0.5], [1, 0.5]] }, { base_layers: 2, brim: 0 });
+      check('floor: no draft turn sinks into the one below',
+            minGap(pts) > 0.119 && w.__previewFloored > 0, 'gap ' + minGap(pts) + ', raised ' + w.__previewFloored);
+      pts = draft({ amp_profile: [[0, 0], [0.3, 0.05], [1, 0.05]] }, { base_layers: 2, brim: 0 });
+      check('floor (must not fire): a gentle wave is left alone', w.__previewFloored === 0, 'raised ' + w.__previewFloored);
+      pts = draft({ amp_profile: [[0, 4], [1, 4]] });
+      check('floor: a point below the bed is reported and not lifted',
+            w.__previewBelowBed > 0 && Math.min(...pts.map(p => p[2])) < -1, 'below ' + w.__previewBelowBed);
+
+      const ramp = () => {
+        const a = new w.Float32Array(5 * PPT * 3);
+        for (let i = 0; i < 5 * PPT; i++) {
+          const th = 2 * Math.PI * (i % PPT) / PPT;
+          a[i * 3] = 30 * Math.cos(th); a[i * 3 + 1] = 1 + i * 0.3 / PPT; a[i * 3 + 2] = -30 * Math.sin(th);
+        }
+        return a;
+      };
+      const maxDz = (a, b) => { let m = 0; for (let i = 1; i < a.length; i += 3) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+      const zCage = [0, 1].map(() => [0, 1, 2].map(() => [0, 0, 3]));
+      const ffd = { point_ffd_enable: true, point_ffd_grid: [[0, 0, 0], [0, 0, 0]], point_ffd_strength: 1 };
+      const lifted = cap => {
+        w.setPreviewAmpMax(cap);
+        const a = ramp();
+        w.applyPointEditsPreview(ffd, a, 5 * PPT, PPT, { ffdCage: zCage });
+        return maxDz(a, ramp());
+      };
+      check('FFD Z is capped at the printer\'s z_amp_max', near(lifted(0.95), 0.95, 0.001), String(lifted(0.95)));
+      check('FFD Z (must not fire): inside the cap it is not changed', near(lifted(4), 3, 0.001), String(lifted(4)));
+      const smoothed = closed => {
+        const a = ramp();
+        w.applyPointEditsPreview({ point_smooth_enable: true, point_smooth_iterations: 1 }, a, 5 * PPT, PPT,
+                                 { closedRings: closed });
+        return maxDz(a, ramp());
+      };
+      check('Smooth on a spiral averages path neighbours (an even ramp stays put)', smoothed(false) < 0.001, String(smoothed(false)));
+      check('Smooth (must not fire): a contour stack still wraps within its ring', smoothed(true) > 0.05, String(smoothed(true)));
+
+      const fab = { loop_per_turn: 20, loop_mode: 'dip', loop_row: 0.6, loop_up: 0.9, loop_wave_amp: 2 };
+      w.setPreviewLoopCaps(0.95, 0.65, false, 0.5);
+      let lf = w.__resolveLoopFabric(fab, 30);
+      check('loop wave is clamped on a printer without a probe too',
+            lf.loopH + 2 * lf.waveAmp <= 0.95 + 1e-9 && lf.zClamped, lf.loopH + ' + 2*' + lf.waveAmp);
+      w.setPreviewLoopCaps(10, 10, false, 0.5);
+      lf = w.__resolveLoopFabric(fab, 30);
+      check('loop wave (must not fire): room to spare leaves it alone', lf.waveAmp === 2 && !lf.zClamped, String(lf.waveAmp));
+
+      w.setPreviewAmpMax(4);
+      const tex = { pattern: 'hwave', pattern_amp: 2, pattern_bands: 40, pattern_fade_in: 0,
+                    amp_profile: [[0, 1], [1, 1]], hybrid_base_height: 3 };
+      const band = (p, lo, hi) => p.filter(q => q[2] > lo && q[2] < hi);
+      const swing = p => { const r = p.map(q => Math.hypot(q[0], q[1])); return Math.max(...r) - Math.min(...r); };
+      pts = draft(tex, { hybrid_base: true });
+      const under = band(pts, 0, 2.9);
+      check('hybrid: the base is a plain outline, and the print ends at Height',
+            swing(under) < 0.01 && near(pts[pts.length - 1][2], 12, 0.35) && near(pts[0][2], 0.3, 0.001),
+            swing(under) + ', ' + pts[0][2] + '..' + pts[pts.length - 1][2]);
+      const seamTurn = pts.slice(9 * PPT, 10 * PPT);
+      check('hybrid: the wave starts from zero at the seam',
+            near(seamTurn[0][2], 3, 0.001) && seamTurn.every((q, k) =>
+              Math.abs(q[2] - (3 + k * 0.3 / PPT)) <= 0.18 * k / PPT + 0.001), JSON.stringify(seamTurn[30]));
+      pts = draft(tex, { base_layers: 0, brim: 0 });
+      check('hybrid (must not fire): without a base the texture and wave start at the bed',
+            swing(band(pts, 0, 2.9)) > 1, String(swing(band(pts, 0, 2.9))));
+
+      const star = w.wallMinFactor({ shape: 'star', star_points: 5, star_depth: 0.5 }, 0);
+      check('slope readout uses the narrowest radius of the shape', near(star, 0.5, 0.01), String(star));
+      check('slope (must not fire): a plain circle keeps the nominal radius',
+            w.wallMinFactor({ shape: 'circle' }, 0) === 1, 'changed');
+
+      const realStack = w.getMeshContourStack;
+      const eighth = (rx, ry) => {
+        const ring = Array.from({ length: 120 }, (_, k) => {
+          const a = k * Math.PI / 60, r = 1 / Math.hypot(Math.cos(a) / rx, Math.sin(a) / ry);
+          return [r * Math.cos(a), r * Math.sin(a)];
+        });
+        w.getMeshContourStack = () => ({ heightMm: 12, rings: [ring, ring] });
+        const q = draft({ z_waves: 0 }, { mesh_texture_active: true })[15];
+        return Math.atan2(q[1], q[0]) * 180 / Math.PI;
+      };
+      const oval = eighth(30, 10), round = eighth(20, 20);
+      w.getMeshContourStack = realStack;
+      check('Wrap around: ring points are spaced by perimeter, as the server spaces them', Math.abs(oval - 45) > 5, oval + ' deg');
+      check('Wrap around (must not fire): on a round mesh that is the same as by angle', near(round, 45, 0.1), round + ' deg');
+
+      w.__testSelectPrinter('bambu_a1');
+      await load({ printer: 'bambu_a1', amp_profile: [[0, 4], [1, 4]], base_layers: 0 });
+      setVal('d-radius', 31);
+      await until(() => shown('draft-bed-notice'), 3000);
+      check('a draft that dips below the bed says so', shown('draft-bed-notice'), 'no notice');
+      setVal('d-radius', 30);
+      await load({ amp_profile: [[0, 0], [1, 0.5]], base_layers: 2 });
+      setVal('d-radius', 31);
+      await until(() => !shown('draft-bed-notice'), 3000);
+      check('below-bed notice (must not fire) on a printable design', !shown('draft-bed-notice'), 'shown');
+      } catch (e) {
+        check('draft-vs-generator section ran', false, e.message);
+      }
+      w.__testSelectPrinter('trident');
+
+      w.fetch = realFetch; w.alert = realAlert; delete w.indexedDB.open;
+      if (savedDesign) await load(savedDesign);
+      w.__testSelectPrinter(printerBefore);
+    }
+
     return results;
   }
 

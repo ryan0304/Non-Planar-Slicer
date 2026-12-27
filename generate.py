@@ -10,7 +10,7 @@ A wavy non-planar vase (default demo)::
 A taller, twisting star column with bigger waves::
 
     python generate.py --shape star --radius 30 --height 80 \
-        --z-amp 3 --z-waves 6 --z-twist 1.5 --out star.gcode
+        --z-amp 0.9 --z-waves 6 --z-twist 1.5 --out star.gcode
 
 Then open viewer/index.html in a browser and drag the .gcode file onto it.
 """
@@ -18,15 +18,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
+import tempfile
 from typing import Callable
 
 from trident_gcode import TRIDENT, GcodeWriter, PrinterProfile
+from trident_gcode.analyze import analyze_gcode
 from trident_gcode.paths import SpiralSpec, circle, star, superellipse
 from trident_gcode.generators import (
     build_continuous_spiral, build_mesh_spiral, build_surface_spiral,
 )
+
+
+def _analyze_text(text: str, profile: PrinterProfile):
+    fd, path = tempfile.mkstemp(suffix=".gcode")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return analyze_gcode(path, profile=profile)
+    finally:
+        os.remove(path)
+
+
+def _print_risks(analysis, writer) -> None:
+    if writer.z_floor_events:
+        print(f"  WARNING         : {writer.z_floor_events} wall points were raised so "
+              f"no turn sinks into the plastic under it (the shape differs from "
+              f"the one requested)")
+    for issue in analysis.issues:
+        print(f"  WARNING         : {issue}")
 
 
 def make_shape(name: str, radius: float, star_points: int = 5, star_depth: float = 0.35):
@@ -165,7 +187,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # Twist + non-planar modulation
     ap.add_argument("--xy-twist", type=float, default=0.0,
                     help="rotate the cross-section over height (turns) for a twisted column")
-    ap.add_argument("--z-amp", type=float, default=0.8, help="wave amplitude (mm); 0 = flat top, max 0.95")
+    ap.add_argument("--z-amp", type=float, default=None,
+                    help="wave amplitude (mm); 0 = flat top. Default 0.8, or the "
+                         "printer's z_amp_max if lower. Values above z_amp_max "
+                         "(0.95 on the Trident) are refused")
     ap.add_argument("--z-waves", type=int, default=4, help="waves around perimeter")
     ap.add_argument("--z-twist", type=float, default=0.0, help="wave rotation over height (turns)")
 
@@ -328,6 +353,23 @@ def main(argv: list[str] | None = None) -> int:
         if machine_raw:
             apply_machine_overrides(profile, machine_raw)
 
+    # ---- numbers that must be refused, not generated from --------------------
+    for flag, value in (("--layer-height", args.layer_height), ("--flow", args.flow)):
+        if not (isinstance(value, (int, float)) and math.isfinite(value) and value > 0):
+            print(f"ERROR: {flag} must be a number greater than 0, got {value!r}",
+                  file=sys.stderr)
+            return 1
+    z_amp_max = profile.z_amp_max
+    if args.z_amp is None:
+        args.z_amp = min(0.8, z_amp_max)
+    elif not args.surface and not (isinstance(args.z_amp, (int, float))
+                                   and abs(args.z_amp) <= z_amp_max):
+        print(f"ERROR: --z-amp {args.z_amp} exceeds {profile.name}'s z_amp_max of "
+              f"{z_amp_max}mm: a taller wave lets the toolhead strike plastic it "
+              f"has already printed. Use --z-amp {z_amp_max} or less.",
+              file=sys.stderr)
+        return 1
+
     # ---- line width ---------------------------------------------------------
     line_width = args.line_width if args.line_width is not None else round(args.nozzle * 1.125, 3)
     if line_width < args.nozzle:
@@ -459,16 +501,23 @@ def main(argv: list[str] | None = None) -> int:
         if out.endswith(".gcode"):
             out = out[:-6] + ".py"
         name = args.surface or (args.stl and "mesh") or args.shape
-        script = writer_to_fc_script(writer, design_name=f"trident_{name}")
+        try:
+            script = writer_to_fc_script(writer, design_name=f"trident_{name}")
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 1
         with open(out, "w", encoding="utf-8") as fh:
             fh.write(script)
         print(f"Wrote {out}  (FullControl script - paste into fullcontrol.xyz or run with the fullcontrol package)")
         print(f"  moves           : {len(writer.moves)}")
         print(f"  line/layer      : {writer.line_width}mm / {writer.layer_height}mm")
         print(f"  max Z-rate      : {report['max_z_rate_mm_s']}mm/s (clamps baked into feedrates)")
+        _print_risks(_analyze_text(writer.text(), profile), writer)
         return 0
 
     writer.save(args.out)
+    # Check the finished file before saying anything is OK about it.
+    analysis = analyze_gcode(args.out, profile=profile)
 
     print(f"Wrote {args.out}")
     if args.surface:
@@ -507,11 +556,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  WARNING         : {report['width_clamp_events']} moves had "
               f"local line width clamped to [0.5,2.0]x nominal (width curve out of band)")
     zr = report['max_z_rate_mm_s']
-    ok = "OK" if zr <= profile.max_z_velocity + 0.05 else "OVER LIMIT"
+    if zr > profile.max_z_velocity + 0.05:
+        ok = "OVER LIMIT"
+    else:
+        ok = "see WARNINGS below" if analysis.issues else "OK"
     print(f"  max Z-rate      : {zr}mm/s / {profile.max_z_velocity}mm/s [{ok}]")
     b = report["bounds"]
     print(f"  bbox min/max    : {tuple(round(v,1) for v in b['min'])} / "
           f"{tuple(round(v,1) for v in b['max'])}")
+    _print_risks(analysis, writer)
     print("\nOpen viewer/index.html in a browser and drop the .gcode file on it.")
     return 0
 

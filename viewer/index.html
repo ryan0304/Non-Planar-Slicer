@@ -51,7 +51,7 @@
               <polyline points="12 6 12 12 16 14"></polyline>
             </svg>
           </button>
-          <input type="file" id="load-design-file" accept=".trident,.stl" hidden>
+          <input type="file" id="load-design-file" accept=".trident,.json,.stl" hidden>
         </div>
       </div>
     </div>
@@ -118,6 +118,9 @@
               </div>
 
               <!-- ---- Filament bar ---- -->
+              <div id="filament-notice" class="mb-notice mb-notice-warn" style="display:none" role="alert"></div>
+              <div id="design-notice" class="mb-notice mb-notice-warn" style="display:none" role="alert"></div>
+              <div id="draft-bed-notice" class="mb-notice mb-notice-warn" style="display:none" role="alert"></div>
               <div id="filament-bar" class="mb-bar" style="margin-top: 4px;">
                 <div class="mb-row1" id="filament-bar-row">
                   <span class="mb-bar-label">Filament:</span>
@@ -260,8 +263,9 @@
 
                   <div class="drow" id="row-hybrid-height"><span>Hybrid base height (mm)
                       <button type="button" class="fm-info-btn"
-                        data-tip="Solid planar layers (real walls + infill, sliced by a local OrcaSlicer install) from the bed up to this height, then the usual non-planar wall continues above it. 0 = off. Zone Overrides and Point Edit Modifiers do not apply to a hybrid base.">&#9432;</button>
+                        data-tip="Solid planar layers (real walls + infill, sliced by a local OrcaSlicer install) from the bed up to this height, then the usual non-planar wall continues above it. 0 = off. Zone Overrides apply only to the wall above the base; Point Edit Modifiers are ignored while a base height is set.">&#9432;</button>
                     </span><input type="number" id="d-hybrid-height" min="0" step="0.5"></div>
+                  <div class="hint tight-top" id="hybrid-preview-note" style="display:none"></div>
                   <div class="drow" id="row-hybrid-walls"><span>Hybrid wall count</span>
                     <input type="number" id="d-hybrid-walls" min="1" max="8" step="1"></div>
                   <div class="drow" id="row-hybrid-infill"><span>Hybrid infill density</span>
@@ -392,9 +396,9 @@
                         step="0.5"></div>
                     <div class="drow"><span>Pattern twist</span><input type="number" id="d-ptwist" min="-3" max="3"
                         step="0.25"></div>
-                    <div class="drow"><span>Fade in</span><input type="number" id="d-pfadein" min="0" max="1"
+                    <div class="drow"><span>Fade in</span><input type="number" id="d-pfadein" min="0" max="0.5"
                         step="0.05"></div>
-                    <div class="drow"><span>Fade out</span><input type="number" id="d-pfadeout" min="0" max="1"
+                    <div class="drow"><span>Fade out</span><input type="number" id="d-pfadeout" min="0" max="0.5"
                         step="0.05"></div>
                     <div class="drow"><span>Open lattice (mesh)</span><input type="checkbox" id="d-palternate"></div>
                     <div class="hint" id="lattice-hint" style="display:none;margin-top:2px">Zigzags bond only at
@@ -436,6 +440,8 @@
                         <option value="jitter">Jitter</option>
                       </select>
                     </div>
+                    <div class="hint tight-top" id="loop-jitter-note" style="display:none">Jitter has no effect in
+                      loop fabric: it prints as Stagger. It only applies to loops over a textured STL.</div>
                     <div class="drow" id="row-loop-jitter"><span>Jitter</span><input type="number" id="d-loop-jitter"
                         min="0" max="1" step="0.1"></div>
                     <div class="drow"><span>Stitch motion</span>
@@ -1487,7 +1493,7 @@ Range: [0%, 100%]">Seam intensity (%)</span>
         </div>
         <div class="pm-field-row" id="row-wipe-before">
           <span class="pm-field-label fm-hover-target" style="cursor:help;"
-            data-tip-html="How much of the retraction happens in place BEFORE the wipe move starts; the rest retracts DURING the wipe move.<br><span style=&quot;color:var(--ink-muted)&quot;>parameter: <code>retract_before_wipe</code> (sent as a 0-1 fraction)<br>Default: 100%</span>">Retract
+            data-tip-html="How much of the retraction happens in place BEFORE the wipe move starts; the rest retracts DURING the wipe move.<br><span style=&quot;color:var(--ink-muted)&quot;>parameter: <code>retract_before_wipe</code> (sent as 0-100 percent)<br>Default: 100%</span>">Retract
             amount before wipe</span>
           <span class="pm-field-control">
             <input type="range" id="d-wipe-before" min="0" max="100" step="5" style="width:100px">
@@ -1561,7 +1567,7 @@ Range: [0%, 100%]">Seam intensity (%)</span>
         </div>
         <div class="pm-field-row" id="row-hybrid-fan">
           <span class="pm-field-label fm-hover-target" style="cursor:help;"
-            data-tip-html="Independent part-cooling fan speed for the solid planar base, separate from the non-planar wall's own Wall fan min/Wall fan max above. Set it to run the base at a different speed than the wall -- OrcaSlicer's own fan curve for the base is never used (this app always replays the base through its own fan control). Blank = the base gets no fan command of its own and the wall's Fan off/Wall fan min logic decides when the fan first turns on, same as today.<br><span style=&quot;color:var(--ink-muted)&quot;>parameter: <code>planar_fan_speed</code> (sent as a 0-1 fraction)<br>Default: auto (same as the wall's own cold-start setting)</span>">Base
+            data-tip-html="Independent part-cooling fan speed for the solid planar base, separate from the non-planar wall's own Wall fan min/Wall fan max above. Set it to run the base at a different speed than the wall -- OrcaSlicer's own fan curve for the base is never used (this app always replays the base through its own fan control). Blank = the base gets no fan command of its own and the wall's Fan off/Wall fan min logic decides when the fan first turns on, same as today.<br><span style=&quot;color:var(--ink-muted)&quot;>parameter: <code>planar_fan_speed</code> (sent as 0-100 percent)<br>Default: auto (same as the wall's own cold-start setting)</span>">Base
             fan speed</span>
           <span class="pm-field-control">
             <input type="number" id="d-hybrid-fan" class="pm-field-input" min="0" max="100" step="5"

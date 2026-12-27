@@ -171,6 +171,19 @@ def test_filament_json_defaults_and_clamps():
           "restrictive profile's ceiling, never a hardcoded 210",
           f_cold["nozzle_temperature"])
 
+    # GcodeWriter applies the flow ratio to replayed moves; Orca must not.
+    for name in ("PETG", "TPU"):
+        fj = build_filament_json(FilamentSettings.from_orca(name), profile)
+        check(fj["filament_flow_ratio"] == ["1"],
+              "filament_json: %s flow ratio is left to the writer" % name,
+              fj["filament_flow_ratio"])
+    pj = build_process_json(profile, layer_height=0.3, first_layer_height=0.3,
+                            wall_count=2, infill_density=0.15,
+                            infill_pattern="grid", line_width=0.45)
+    check(pj.get("initial_layer_print_height") == "0.3"
+          and "initial_layer_height" not in pj,
+          "process_json: first layer uses Orca's own key name", str(pj))
+
 
 
 # ---------------------------------------------------------------------------

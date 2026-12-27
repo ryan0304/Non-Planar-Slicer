@@ -66,6 +66,19 @@ services:
       - key: TRIDENT_MAX_HYBRID_MESH_TRIANGLES
         value: "8000"
 
+      # Hosting limits for a 512 MB / 0.1 vCPU instance (serve.py; each is
+      # unlimited/built-in when unset, and can only tighten). UNMEASURED ON
+      # RENDER: these are conservative guesses, not load-test results.
+      # Render does NOT apply new env vars from this file to an existing
+      # service -- add them by hand in the dashboard
+      # (ORCA_RENDER_DEPLOYMENT.md section 12).
+      - key: TRIDENT_MAX_CONCURRENT_JOBS
+        value: "2"
+      - key: TRIDENT_MAX_MESH_TRIANGLES
+        value: "100000"
+      - key: TRIDENT_MAX_MESH_CACHE_TRIANGLES
+        value: "200000"
+
     # PORT is injected by Render at runtime and read by serve.py's
     # _bind_config(); it is deliberately NOT set here.
     #

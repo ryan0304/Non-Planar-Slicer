@@ -24,6 +24,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .gcode_command import canonical_command, canonical_commands
 from .printer_import import RawConfig, ParsedField
 from .profile import PrinterProfile
 
@@ -154,10 +155,13 @@ _DEFAULT_END_GCODE = (
 _NOZZLE_PLACEHOLDER_NAMES = (
     "first_layer_temperature", "nozzle_temperature_initial_layer",
     "nozzle_temperature", "temperature", "extruder_temperature",
+    "material_print_temperature_layer_0", "material_print_temperature",
 )
 _BED_PLACEHOLDER_NAMES = (
     "first_layer_bed_temperature", "bed_temperature_initial_layer",
     "bed_temperature", "hot_plate_temp_initial_layer", "hot_plate_temp",
+    "bed_temperature_initial_layer_single",
+    "material_bed_temperature_layer_0", "material_bed_temperature",
 )
 _MATERIAL_PLACEHOLDER_NAMES = ("filament_type",)
 
@@ -175,11 +179,16 @@ _SUBST_GROUPS = [
 ]
 
 
+# A per-extruder index. This app drives one extruder, so the slicer's "whichever
+# tool starts the print" means the same value as [0].
+_INDEX = r'(?:\[(?:\d+|initial_extruder|initial_tool|initial_no_support_extruder|current_extruder)\])?'
+
+
 def _normalize_placeholders(text: str) -> str:
     """Map known slicer placeholders ([foo], {foo}, {foo[0]}) onto ours."""
     for names_pat, repl in _SUBST_GROUPS:
-        text = re.sub(r'\{(?:' + names_pat + r')(?:\[\d+\])?\}', repl, text, flags=re.IGNORECASE)
-        text = re.sub(r'\[(?:' + names_pat + r')(?:\[\d+\])?\]', repl, text, flags=re.IGNORECASE)
+        text = re.sub(r'\{(?:' + names_pat + r')' + _INDEX + r'\}', repl, text, flags=re.IGNORECASE)
+        text = re.sub(r'\[(?:' + names_pat + r')' + _INDEX + r'\]', repl, text, flags=re.IGNORECASE)
     return text
 
 
@@ -232,6 +241,7 @@ def _escape_unknown_braces(text: str) -> tuple[str, list[str]]:
 _BLOCKED_TOKENS = {
     "M500", "M502", "M501", "M851", "M206", "M290", "M112", "M999",
     "RESTART", "FIRMWARE_RESTART", "M303", "SET_KINEMATIC_POSITION",
+    "SAVE_CONFIG", "M428", "M665", "M666", "RUN_SHELL_COMMAND",
 }
 _WARN_TOKENS = {
     "M92", "M201", "M203", "M204", "M205", "M301", "M304", "M900",
@@ -250,13 +260,95 @@ _BLOCKED_REASONS = {
     "FIRMWARE_RESTART": "restarts the firmware mid-macro",
     "M303": "PID autotune - heats unattended for minutes with no operator present",
     "SET_KINEMATIC_POSITION": "defeats limit checking outright",
+    "SAVE_CONFIG": "rewrites printer.cfg and restarts the firmware",
+    "M428": "redefines the home offset from wherever the toolhead happens to be",
+    "M665": "changes the delta geometry",
+    "M666": "changes the stored endstop offsets",
+    "RUN_SHELL_COMMAND": "runs a program on the printer's host computer",
 }
-_SET_OFFSET_Z_RE = re.compile(r'\bZ(?:_ADJUST)?\s*=\s*(-?\d+(?:\.\d+)?)', re.IGNORECASE)
+_OFFSET_Z_RE = re.compile(r'(?<![A-Z0-9_])Z(_ADJUST)?\s*=\s*(\S*)')
+
+_HEATER_COMMANDS = ("M104", "M109", "M140", "M190")
 
 _MAX_GCODE_BYTES = 20 * 1024
 _MAX_GCODE_LINES = 500
 
-_START_MACRO_RE = re.compile(r'(PRINT_START|START_PRINT|PRINT_BEGIN)', re.IGNORECASE)
+# Matched as whole command names: CLEAR_PRINT_START or PRINT_START_PREHEAD is
+# not a call to the start macro and homes nothing.
+_START_MACROS = ("PRINT_START", "START_PRINT", "PRINT_BEGIN")
+
+
+def _number(text: str) -> float | None:
+    try:
+        return float(text.replace('"', "").replace("'", ""))
+    except ValueError:
+        return None
+
+
+def _apply_offset(args: str, total: float) -> tuple[str | None, float]:
+    """(why a SET_GCODE_OFFSET line must be removed or None, Z offset in force
+    after it). Z replaces the offset and Z_ADJUST adds to it, so lines that are
+    each small can stack up: the running total is what gets judged."""
+    absolute, adjust = None, None
+    for is_adjust, value in _OFFSET_Z_RE.findall(args):
+        z = _number(value)
+        if z is None:
+            return "sets a Z offset that cannot be read, so it cannot be checked", total
+        if not abs(z) <= 1.0:          # written this way so NaN is rejected too
+            return "sets a large Z offset, changing the effective bed position", total
+        if is_adjust:
+            adjust = z
+        else:
+            absolute = z
+    if absolute is not None:
+        new = absolute
+    elif adjust is not None:
+        new = round(total + adjust, 6)
+    else:
+        return None, total
+    if abs(new) > 1.0:
+        return (f"adds up to a Z offset of {new:g} mm, beyond the 1 mm limit, "
+                f"changing the effective bed position"), total
+    return None, new
+
+
+def _disables_soft_endstops(head: str, args: str) -> bool:
+    """The blanket forms, M211 S0 and M564 S0."""
+    if head not in ("M211", "M564"):
+        return False
+    m = re.search(r'S\s*(\d+(?:\.\d*)?)', args)
+    return bool(m) and float(m.group(1)) == 0.0
+
+
+def _track_endstop_axes(args: str, off: set[str]) -> None:
+    """Follow the per-axis form (M211 X0 Y0 Z0, used by Bambu's own start
+    G-code) and what restores it (X1, S1, R)."""
+    if re.search(r'R|S\s*1', args):
+        off.clear()
+    for axis, value in re.findall(r'([XYZ])\s*(\d+)', args):
+        off.add(axis) if int(value) == 0 else off.discard(axis)
+
+
+def _homes_all_axes(commands: list[tuple[str, str]]) -> bool:
+    """A bare G28 homes everything; G28 with axes must add up to X, Y and Z."""
+    homed: set[str] = set()
+    for head, args in commands:
+        if head != "G28":
+            continue
+        axes = {a for a in "XYZ" if a in args}
+        if not axes:
+            return True
+        homed |= axes
+    return homed == {"X", "Y", "Z"}
+
+
+def _is_cooldown(head: str, args: str) -> bool:
+    if head in ("PRINT_END", "TURN_OFF_HEATERS"):
+        return True
+    if head in ("M104", "M140"):
+        m = re.search(r'S\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))', args)
+        return bool(m) and float(m.group(1)) == 0.0
+    return False
 
 
 def _hash_comments_to_semicolons(text: str) -> tuple[str, int]:
@@ -297,20 +389,13 @@ def _command_text(text: str) -> str:
     return "\n".join(out)
 
 
-def _has_start_macro_call(code: str) -> bool:
-    """True when a line actually CALLS a start macro (first token), rather than
-    merely mentioning one somewhere in its arguments or text."""
-    for line in code.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        head = s.split(None, 1)[0]
-        if _START_MACRO_RE.search(head):
-            return True
-    return False
+def _has_start_macro_call(commands: list[tuple[str, str]]) -> bool:
+    """True when a line actually CALLS a start macro, rather than merely
+    mentioning one somewhere in its arguments or text."""
+    return any(head in _START_MACROS for head, _args in commands)
 
 
-def _has_parameterized_start_macro_call(code: str) -> bool:
+def _has_parameterized_start_macro_call(commands: list[tuple[str, str]]) -> bool:
     """True when a line CALLS a start macro AND passes it arguments (a bare
     '=' anywhere on the line, Klipper's only call syntax for macro params).
     That is the signal that the macro is responsible for heating -- e.g. a
@@ -319,38 +404,20 @@ def _has_parameterized_start_macro_call(code: str) -> bool:
     guarantee, so it does NOT count here (unlike _has_start_macro_call, which
     is deliberately more permissive for the pre-existing "never sets a
     temperature" warning)."""
-    for line in code.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        head = s.split(None, 1)[0]
-        if _START_MACRO_RE.search(head) and "=" in s:
-            return True
-    return False
+    return any(head in _START_MACROS and "=" in args for head, args in commands)
 
 
 # M104/M140 SET a target and return immediately; M109/M190 SET **and wait**
 # for it to be reached. A block with only the non-blocking form is not
 # actually done heating -- see _repair_missing_heating.
-_M104_RE = re.compile(r'^\s*M104\b', re.IGNORECASE)
-_M109_RE = re.compile(r'^\s*M109\b', re.IGNORECASE)
-_M140_RE = re.compile(r'^\s*M140\b', re.IGNORECASE)
-_M190_RE = re.compile(r'^\s*M190\b', re.IGNORECASE)
-_G28_LINE_RE = re.compile(r'^\s*G28\b', re.IGNORECASE)
-_M82_LINE_RE = re.compile(r'^\s*M82\b', re.IGNORECASE)
-_M83_LINE_RE = re.compile(r'^\s*M83\b', re.IGNORECASE)
-
 _AUTO_TAG = "[auto-added]"
 
 
-def _last_line_index(lines: list[str], cmd_re: re.Pattern) -> int | None:
-    """Index of the LAST line in ``lines`` whose command text (','-free of
-    inline ';' comments and '(...)' asides) matches ``cmd_re``, or None."""
+def _last_line_index(lines: list[str], command: str) -> int | None:
+    """Index of the LAST line in ``lines`` that executes ``command``, or None."""
     idx = None
     for i, ln in enumerate(lines):
-        code = ln.split(";", 1)[0]
-        code = re.sub(r'\([^)]*\)', " ", code)
-        if cmd_re.match(code):
+        if canonical_command(ln)[0] == command:
             idx = i
     return idx
 
@@ -415,15 +482,15 @@ def _repair_missing_heating(text: str) -> tuple[str, list[Issue]]:
     heating is already fully present (M109 AND M190, or a parameterized
     macro call).
     """
-    code_lines = _command_text(text).splitlines()
+    commands = canonical_commands(text)
+    heads = {head for head, _args in commands}
 
-    has_m104 = any(_M104_RE.match(ln) for ln in code_lines)
-    has_m109 = any(_M109_RE.match(ln) for ln in code_lines)
-    has_m140 = any(_M140_RE.match(ln) for ln in code_lines)
-    has_m190 = any(_M190_RE.match(ln) for ln in code_lines)
+    has_m104 = "M104" in heads
+    has_m109 = "M109" in heads
+    has_m140 = "M140" in heads
+    has_m190 = "M190" in heads
     has_temp = has_m104 or has_m109 or has_m140 or has_m190
-    has_macro_params = _has_parameterized_start_macro_call("\n".join(code_lines))
-    if has_macro_params:
+    if _has_parameterized_start_macro_call(commands):
         return text, []
 
     if has_temp:
@@ -438,11 +505,7 @@ def _repair_missing_heating(text: str) -> tuple[str, list[Issue]]:
 
     # Recompute against the NEW lines (with M140 already prepended) to find
     # the LAST G28 -- the shift by one line is deliberate, not a bug.
-    code_after_bed = _command_text("\n".join(lines)).splitlines()
-    g28_idx = None
-    for i, ln in enumerate(code_after_bed):
-        if _G28_LINE_RE.match(ln):
-            g28_idx = i
+    g28_idx = _last_line_index(lines, "G28")
     insert_at = (g28_idx + 1) if g28_idx is not None else 1
 
     nozzle_block = [
@@ -461,9 +524,7 @@ def _repair_missing_heating(text: str) -> tuple[str, list[Issue]]:
         "move). Lines are marked " + _AUTO_TAG + " -- review them before printing.",
         "warn")]
 
-    has_m82 = any(_M82_LINE_RE.match(ln) for ln in code_lines)
-    has_m83 = any(_M83_LINE_RE.match(ln) for ln in code_lines)
-    if not has_m82 and not has_m83:
+    if "M82" not in heads and "M83" not in heads:
         m83_line = "M83                            ; " + _AUTO_TAG + " relative extrusion (this generator emits E deltas)"
         lines.append(m83_line)
         issues.append(Issue(
@@ -490,7 +551,7 @@ def _repair_incomplete_heating(text: str, *, has_m104: bool, has_m109: bool,
     issues: list[Issue] = []
 
     if has_m140 and not has_m190:
-        idx = _last_line_index(lines, _M140_RE)
+        idx = _last_line_index(lines, "M140")
         lines.insert(idx + 1, "M190 S{bed_temp:.0f}          ; " + _AUTO_TAG +
                      " wait for the bed to finish heating (was set but never waited on)")
         issues.append(Issue(
@@ -508,7 +569,7 @@ def _repair_incomplete_heating(text: str, *, has_m104: bool, has_m109: bool,
             "warn"))
 
     if has_m104 and not has_m109:
-        idx = _last_line_index(lines, _M104_RE)
+        idx = _last_line_index(lines, "M104")
         lines.insert(idx + 1, "M109 S{nozzle_temp:.0f}       ; " + _AUTO_TAG +
                      " wait for the nozzle to reach temp (was set but never waited on)")
         issues.append(Issue(
@@ -595,31 +656,84 @@ def sanitize_gcode(text: str, kind: str, *, allow_raw_gcode: bool = False, repai
         issues.extend(repair_issues)
 
     out_lines: list[str] = []
+    z_offset = 0.0
+    endstops_off: set[str] = set()
+    endstop_lines = False
     for line in text.splitlines():
-        s = line.strip()
-        if not s or s[0] in (";", "("):
-            out_lines.append(line)
-            continue
-        head = s.split(None, 1)[0].upper()
+        head, args = canonical_command(line)
+        base = head.split(".", 1)[0] if head.startswith("M") else head
         reason = None
-        if head in _BLOCKED_TOKENS:
+        if base in _BLOCKED_TOKENS:
+            head = base
             reason = _BLOCKED_REASONS.get(head, "mutates persistent printer state")
         elif head == "SET_GCODE_OFFSET":
-            m = _SET_OFFSET_Z_RE.search(s)
-            if m and abs(float(m.group(1))) > 1.0:
-                reason = "sets a large Z offset, changing the effective bed position"
+            reason, new_offset = _apply_offset(args, z_offset)
+            # A line kept by allow_raw_gcode still moves the offset.
+            if not reason or allow_raw_gcode:
+                z_offset = new_offset
+        elif _disables_soft_endstops(head, args):
+            reason = "turns off the soft endstops, the last guard against driving past the bed"
+        elif head == "M211":
+            _track_endstop_axes(args, endstops_off)
+            endstop_lines = endstop_lines or bool(endstops_off)
+        elif head == "G92" and (not args or any(a in args for a in "XYZ")):
+            why = ("redefines the toolhead position, so every later move and limit "
+                   "check is offset from the real machine")
+            # Shipped profiles set Z this way after probing. Removing that line
+            # would silently move the print height, so the user has to decide.
+            if kind == "start" and "Z" in args:
+                if not allow_raw_gcode:
+                    issues.append(Issue(
+                        field_name,
+                        f"'{line.strip()}' {why}. Removing it could change the print "
+                        f"height, so it is not removed for you: home with G28 instead "
+                        f"and delete this line.",
+                        "error"))
+            else:
+                reason = why
         if reason and not allow_raw_gcode:
             stripped.append((line, reason))
             issues.append(Issue(field_name, f"removed '{head}': {reason}.", "warn"))
             continue
-        if head in _WARN_TOKENS:
+        if base in _WARN_TOKENS:
             issues.append(Issue(
                 field_name,
-                f"'{head}' changes machine motion/PID settings for the rest of the session.",
+                f"'{base}' changes machine motion/PID settings for the rest of the session.",
                 "warn"))
+        # Unknown placeholders were brace-escaped above (or are still in
+        # [brackets]); the printer would get the text instead of a temperature.
+        if head in _HEATER_COMMANDS and any(t in args for t in ("{{", "}}", "[")):
+            issues.append(Issue(
+                field_name,
+                f"'{head}' has a placeholder this app cannot fill in, so the "
+                f"command would reach the printer broken. Replace it with a number or a "
+                f"supported placeholder such as {{nozzle_temp:.0f}} or "
+                f"{{bed_temp:.0f}}.",
+                "error"))
         out_lines.append(line)
 
     clean = "\n".join(out_lines)
+
+    if z_offset != 0.0:
+        issues.append(Issue(
+            field_name,
+            f"{kind} G-code leaves a Z offset of {z_offset:g} mm in force: the nozzle "
+            f"runs that much {'lower' if z_offset < 0 else 'higher'} than homed. "
+            f"Check it on the machine; Z_ADJUST also stacks up from print to print.",
+            "warn"))
+    if endstops_off:
+        issues.append(Issue(
+            field_name,
+            f"{kind} G-code leaves the soft endstops off on "
+            f"{''.join(sorted(endstops_off))} (M211), so nothing stops a move past "
+            f"the bed. Add M211 S1 after the moves that need it.",
+            "error"))
+    elif endstop_lines:
+        issues.append(Issue(
+            field_name,
+            f"{kind} G-code turns the soft endstops off for a while (M211) before "
+            f"restoring them - check the moves in between.",
+            "warn"))
 
     # Mandatory: sanitized text must never make str.format_map raise at
     # generate time. This is the whole point of steps 1-2 above; verify it.
@@ -637,21 +751,42 @@ def sanitize_gcode(text: str, kind: str, *, allow_raw_gcode: bool = False, repai
     # reference to homing is "; see PRINT_START in printer.cfg" executes no
     # G28 at all, and that is the one failure that reliably drives a nozzle
     # through the bed.
-    code = _command_text(clean)
+    commands = canonical_commands(clean)
+    heads = {head for head, _args in commands}
 
     if kind == "start":
-        has_home = bool(re.search(r'^\s*G28\b', code, re.IGNORECASE | re.MULTILINE))
-        has_macro = _has_start_macro_call(code)
-        if not has_home and not has_macro:
+        has_macro = _has_start_macro_call(commands)
+        if not has_macro and not _homes_all_axes(commands):
             issues.append(Issue(
                 "start_gcode",
-                "start G-code never homes the printer; the first move would "
-                "crash into the bed. Add G28.",
+                "start G-code never homes the printer on all of X, Y and Z; the first "
+                "move would crash into the bed. Add a G28 line. If your own macro does "
+                "the homing, add G28 before calling it, or call it PRINT_START, "
+                "START_PRINT or PRINT_BEGIN.",
                 "error"))
-        has_m104_p = bool(re.search(r'^\s*M104\b', code, re.IGNORECASE | re.MULTILINE))
-        has_m109_p = bool(re.search(r'^\s*M109\b', code, re.IGNORECASE | re.MULTILINE))
-        has_m140_p = bool(re.search(r'^\s*M140\b', code, re.IGNORECASE | re.MULTILINE))
-        has_m190_p = bool(re.search(r'^\s*M190\b', code, re.IGNORECASE | re.MULTILINE))
+        absolute, metric = True, True
+        for head, _args in commands:
+            if head in ("G90", "G91"):
+                absolute = head == "G90"
+            elif head in ("G20", "G21"):
+                metric = head == "G21"
+        if not absolute:
+            issues.append(Issue(
+                "start_gcode",
+                "start G-code ends in G91 (relative positioning); the generator sends "
+                "absolute coordinates, so every move would stack on the last. Add G90 "
+                "after your relative moves.",
+                "error"))
+        if not metric:
+            issues.append(Issue(
+                "start_gcode",
+                "start G-code ends in G20 (inch units); the generator sends "
+                "millimetres. Remove G20 or add G21 after it.",
+                "error"))
+        has_m104_p = "M104" in heads
+        has_m109_p = "M109" in heads
+        has_m140_p = "M140" in heads
+        has_m190_p = "M190" in heads
         has_temp = has_m104_p or has_m109_p or has_m140_p or has_m190_p
         if not has_temp and not has_macro:
             issues.append(Issue(
@@ -682,14 +817,14 @@ def sanitize_gcode(text: str, kind: str, *, allow_raw_gcode: bool = False, repai
         # explicit M82 is worse than saying nothing: absolute mode reads every
         # small delta as an absolute target and the extruder grinds/over-
         # extrudes from the first move. That is an error, not a warning.
-        if re.search(r'^\s*M82\b', code, re.IGNORECASE | re.MULTILINE):
+        if "M82" in heads:
             issues.append(Issue(
                 "start_gcode",
                 "start G-code sets M82 (absolute extrusion), but the generator "
                 "emits relative E deltas - the printer would read each delta as "
                 "an absolute target and massively over-extrude. Use M83.",
                 "error"))
-        elif not re.search(r'^\s*M83\b', code, re.IGNORECASE | re.MULTILINE) and not has_macro:
+        elif "M83" not in heads and not has_macro:
             issues.append(Issue(
                 "start_gcode",
                 "no M83 and no start macro seen; the generator emits relative "
@@ -697,9 +832,7 @@ def sanitize_gcode(text: str, kind: str, *, allow_raw_gcode: bool = False, repai
                 "printer will massively over-extrude.",
                 "warn"))
     else:
-        has_cooldown = bool(re.search(
-            r'(M104\s*S0|M140\s*S0|PRINT_END|TURN_OFF_HEATERS)', code, re.IGNORECASE))
-        if not has_cooldown:
+        if not any(_is_cooldown(head, args) for head, args in commands):
             issues.append(Issue(
                 "end_gcode",
                 "end G-code has no M104 S0 / M140 S0 / PRINT_END / "
@@ -729,6 +862,10 @@ def _extract(source, field_name: str):
     if field_name not in source or source[field_name] is None:
         return None
     return source[field_name], None
+
+
+def _finite(v: float) -> bool:
+    return v == v and v not in (float("inf"), float("-inf"))
 
 
 def _fmt_num(v: float) -> str:
@@ -763,7 +900,7 @@ def _validate_numeric(source, field_name: str, issues: list[Issue],
     raw_value, raw_text = extracted
     try:
         value = float(raw_value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fallback = default if default is not None else lo
         issues.append(Issue(
             field_name, f"{label} value {raw_value!r} is not a number.", "error"))
@@ -822,7 +959,15 @@ def _resolve_print_range(source, axis: str, bed_size: float,
             lo_val = float(lo_ext[0])
             hi_val = float(hi_ext[0])
             ok = True
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            ok = False
+        if ok and not (_finite(lo_val) and _finite(hi_val)):
+            # Rejected, never clamped: NaN survives min()/max() and turns
+            # every bounds check that uses it into a silent pass.
+            issues.append(Issue(
+                min_field,
+                f"{lo_label}/{hi_label} values {lo_ext[0]!r}, {hi_ext[0]!r} are not "
+                f"finite numbers.", "error"))
             ok = False
         if ok:
             # Hard range is 0..bed_size for both, dynamic on bed size.
@@ -947,7 +1092,18 @@ def _validate_probe_extra(source, field_name: str, has_probe: bool,
     raw_val, raw_text = extracted
     try:
         value = float(raw_val)
-    except (TypeError, ValueError):
+        finite = _finite(value)
+    except (TypeError, ValueError, OverflowError):
+        finite = None
+    if finite is False:
+        # A NaN clearance compares False against everything, which would
+        # switch probe-collision detection off without a word.
+        issues.append(Issue(field_name, f"{label} value {raw_val!r} is not a finite number.", "error"))
+        fields_out.append(FieldInfo(field_name, label, unit, group,
+                                     value=default_with_probe if has_probe else 0.0,
+                                     source="default", raw=str(raw_val), note="not finite; using default"))
+        return default_with_probe if has_probe else 0.0
+    if finite is None:
         issues.append(Issue(field_name, f"{label} value {raw_val!r} is not a number.", "error"))
         fields_out.append(FieldInfo(field_name, label, unit, group,
                                      value=default_with_probe if has_probe else 0.0,
@@ -982,7 +1138,7 @@ def _validate_z_amp_max(source, has_probe: bool, probe_clearance: float,
         raw_val, raw_text = extracted
         try:
             value = float(raw_val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = None
         # Non-finite would survive the clamp below (every NaN comparison is
         # False) and then defeat every downstream min() that bounds the wave
@@ -1076,7 +1232,7 @@ def _validate_quality_slope_max(source, issues: list[Issue], fields_out: list[Fi
         raw_val, raw_text = extracted
         try:
             value = float(raw_val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = None
         # Same non-finite trap as z_amp_max: NaN/inf would survive the clamp
         # below (every NaN comparison is False) and then defeat every

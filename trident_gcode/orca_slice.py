@@ -375,7 +375,9 @@ def build_process_json(
         # exact name -- see _machine_name()'s docstring.
         "compatible_printers": [_machine_name(profile)],
         "layer_height": f"{layer_height:g}",
-        "initial_layer_height": f"{first_layer_height:g}",
+        # Orca's key name; "initial_layer_height" is silently ignored and
+        # leaves the inherited 0.2 mm first layer in place.
+        "initial_layer_print_height": f"{first_layer_height:g}",
         "line_width": f"{line_width:g}",
         "wall_loops": str(wall_count),
         "sparse_infill_density": f"{infill_density * 100:.0f}%",
@@ -570,7 +572,9 @@ def build_filament_json(fs: FilamentSettings | None, profile: PrinterProfile) ->
         "nozzle_temperature_initial_layer": [f"{nozzle_temp:g}"],
         "hot_plate_temp": [f"{bed_temp:g}"],
         "hot_plate_temp_initial_layer": [f"{bed_temp:g}"],
-        "filament_flow_ratio": [f"{fs.flow_ratio:g}" if fs and fs.flow_ratio else "1"],
+        # Always 1: GcodeWriter.flow_multiplier applies the filament's flow
+        # ratio to the replayed moves, so Orca applying it too would square it.
+        "filament_flow_ratio": ["1"],
         "filament_retraction_length": [f"{retraction:g}"],
         "filament_diameter": [f"{profile.filament_diameter:g}"],
     }

@@ -63,7 +63,7 @@ python generate.py --out output.gcode
 
 # A taller twisting star column with bigger waves
 python generate.py --shape star --radius 30 --height 80 \
-    --z-amp 3 --z-waves 6 --z-twist 1.5 --out star.gcode
+    --z-amp 0.9 --z-waves 6 --z-twist 1.5 --out star.gcode
 ```
 
 Then open `viewer/index.html` in a browser and **drag the `.gcode` file onto it**.
@@ -104,7 +104,7 @@ are pure Python.
 python tools/make_sample_meshes.py
 
 # Wrap a continuous spiral around one, with non-planar waves
-python generate.py --stl examples/star_prism.stl --z-amp 2 --z-waves 5 \
+python generate.py --stl examples/star_prism.stl --z-amp 0.9 --z-waves 5 \
     --filament "R3D PETG" --out star_mesh.gcode
 ```
 
@@ -125,6 +125,12 @@ volumetric limit) all apply.
 
 Pave a curved surface with a continuous spiral whose Z rides the surface — a
 conformal shell with no stair-stepping (the other half of the Alex Scott look).
+
+> **Do not send these examples to a printer as they are.** The shell alone has
+> nothing under it: the generator reports most of the dome as printing in
+> mid-air, and on the Trident it also reports a probe collision risk. They show
+> the toolpath. A real print needs a solid body under the surface, and a surface
+> low enough that no `PROBE COLLISION RISK` warning appears.
 
 ```bash
 # A domed shell
@@ -181,7 +187,7 @@ state-change steps — the same philosophy as this tool. Any shape you generate 
 can be exported as a ready-to-run **FullControl Python script**:
 
 ```bash
-python generate.py --shape star --xy-twist 2 --z-amp 3 --format fullcontrol --out star_fc.py
+python generate.py --shape star --xy-twist 1 --z-amp 0.9 --format fullcontrol --out star_fc.py
 python generate.py --surface dome --radius 40 --format fullcontrol --out dome_fc.py
 ```
 
@@ -305,7 +311,7 @@ at the printer's own `z_amp_max` — 0.95 mm on the Trident) these can be bold:
 
 ```bash
 python generate.py --pattern ripple --pattern-amp 1.2 --pattern-waves 14 \
-    --pattern-bands 8 --z-amp 2 --filament "R3D PETG" --out textured.gcode
+    --pattern-bands 8 --z-amp 0.9 --filament "R3D PETG" --out textured.gcode
 ```
 
 `--pattern-amp` = depth (mm), `--pattern-waves` = repeats around,
@@ -325,7 +331,7 @@ python serve.py
 ```
 
 then open **http://localhost:8777/viewer/index.html**. `serve.py` is pure
-standard library — it serves the project statically on port 8777 and adds a tiny
+standard library — it serves the app's static files on port 8777 and adds a tiny
 JSON API (`GET /api/filaments`, `POST /api/generate`).
 
 **Picking up where you left off:** the design you were working on is kept in the
@@ -431,6 +437,12 @@ hands them that context too, not just the final numbers; loading one keeps
 adding to the same running log rather than resetting it. Older plain `.json`
 exports from before this still load fine, just with an empty history.
 
+Design files are checked when they load. Values that cannot be used are
+replaced and listed in a notice. If a design names a custom filament this
+browser does not have, the app says so and will not generate until you choose
+one. If it names a printer this browser does not have, the selected printer is
+kept and its limits apply.
+
 **The printer's own probe ceiling is enforced, not just suggested.** The wave
 amplitude is clamped to `[0, z_amp_max]` for whichever printer is selected —
 `0.95 mm` on the Trident — both in the curve editor (drag, reset, loading a
@@ -501,13 +513,19 @@ Two ways to get a base, both on the Model step:
   wall count**, **Hybrid infill density**, and **Hybrid infill pattern**
   (Grid, Line, Triangles, Cubic, Gyroid, Honeycomb, Concentric,
   Rectilinear) control it the way OrcaSlicer's own Strength settings would.
+  Every height (curves, zones, twist, texture) still refers to the whole
+  object. The base follows twist, cage, ovality and lean but is not textured;
+  texture and waves grow in just above it, and a zone texture that falls
+  inside the base is not printed and is reported.
 - **Your own mesh as the base** — import an STL, then under **Use this STL
-  as** pick **Planar base** instead of the default **Texture the whole
-  model**. The mesh prints as its true solid self — holes, bosses and
+  as** keep the default, **Planar base** (the other choice is **Texture the
+  whole model**). The mesh prints as its true solid self — holes, bosses and
   internal features all preserved, no silhouette-extrusion round-trip —
   and the non-planar wall picks up from the mesh's own real top contour.
   **Height** here means only the wall *above* the mesh, not the whole
-  object: a 20 mm mount with Height 200 prints a 220 mm object total.
+  object: a 20 mm mount with Height 200 prints a 220 mm object total. Zones are
+  measured on that wall too. The base's layers may be slightly thinner than
+  you set, so they end exactly at the mesh top.
   **Seam blend** eases that hand-off instead of an abrupt one: **Enable
   seam blend** (on by default) with **Blend height (mm)** (`0` = off
   regardless of the toggle) spans the transition, **Seam style** picks
@@ -655,6 +673,9 @@ printer rather than a bad print:
   move is the classic way to drive a nozzle through a bed — and an explicit
   `M82` is too, since the generator emits relative `E` deltas that an
   absolute-mode printer would read as absolute targets.
+- **Start G-code may not reset Z with `G92` or leave soft endstops off.** A Z
+  offset it leaves in force (at most 1 mm in total) is kept, with a warning.
+  Blocked commands are recognised however they are spelled (`G092`, `N5 M82`).
 - **Hotend and bed `max_temp` are read from the config** and clamped in the
   emitted G-code, so a filament profile can't ask for more than the hardware
   allows.
@@ -744,7 +765,7 @@ a model whose true dimensions are known from its own G-code.
 | `--line-width` | bead width; go wide (1–2 mm) for genuinely *thick* continuous prints |
 | `--line-width-curve` | JSON `[[t,mult],...]` multiplying `--line-width` over height (see "Variable line width along the path") |
 | `--xy-twist` | rotate the cross-section over height (turns) — twisted column |
-| `--z-amp` | non-planar wave amplitude (mm); `0` = flat top |
+| `--z-amp` | non-planar wave amplitude (mm); `0` = flat top. Default 0.8, or the printer's `z_amp_max` if that is lower. Anything above `z_amp_max` is refused |
 | `--z-waves` | number of waves around the perimeter |
 | `--z-twist` | how much the wave pattern rotates over the height (turns) |
 | `--print-speed` / `--first-layer-speed` | speeds in mm/s (auto-clamped for Z) |
@@ -777,13 +798,13 @@ Save and reuse any set of generate.py settings as a JSON file:
 
 ```bash
 # Save a config while generating
-python generate.py --shape star --z-amp 3 --save-config my_star.json --out star.gcode
+python generate.py --shape star --z-amp 0.9 --save-config my_star.json --out star.gcode
 
 # Reproduce exactly (byte-identical output)
 python generate.py --config my_star.json --out star2.gcode
 
 # Override a saved setting on the fly
-python generate.py --config my_star.json --z-amp 5 --out star_big.gcode
+python generate.py --config my_star.json --z-amp 0.5 --out star_flatter.gcode
 ```
 
 The JSON uses the same key names as the CLI flags (hyphens become underscores,
@@ -865,6 +886,19 @@ that changes before you do it:
   Anyone with the URL can import printer configs and generate G-code. Setting
   `TRIDENT_BIND=0.0.0.0` is what makes this true, which is why it is opt-in
   and why the server warns on every start when it is set.
+- **Only the web files are downloadable.** Static GET and HEAD serve the app
+  (`.html`, `.js`, `.css`, `.png`, `.svg` under `viewer/`), `.gcode` under
+  `examples/` (which `viewer/dev_smoke.html` loads), and the landing page.
+  Everything else in the checkout is a 404, directory listings included. A new
+  file type or folder has to be added to `_STATIC_ALLOW` in `serve.py`. This
+  does not hide anything of those types inside those folders, so keep private
+  files out of them.
+- **The landing page is `landing/`, served at the site root.** `/` returns
+  `landing/index.html`, and `/css/`, `/js/` and `/assets/` map to the same
+  folders under `landing/` (`.html`, `.js`, `.css`, `.svg`, `.png`, `.webp`,
+  `.jpg`), so the page uses relative URLs. `/landing/...` is a 404: there is
+  one URL per file. The app stays at `/viewer/`. Without
+  `landing/index.html`, `/` redirects to the app.
 - **Custom printers are per-browser, not per-account.** They live in each
   visitor's `localStorage` and are replayed into a server-side session that
   dies with the process. That keeps one visitor's machine limits away from
@@ -917,6 +951,16 @@ else's hosted copy:
   limit, so there is nothing to default to on a local run with no request
   timeout. See that same file for the real numbers a feasibility probe
   measured before these were chosen.
+- **Three more optional hosting limits**, off or at the built-in value when
+  unset, and only ever able to tighten: `TRIDENT_MAX_CONCURRENT_JOBS` (extra
+  requests wait briefly, then get a 503), `TRIDENT_MAX_MESH_TRIANGLES` and
+  `TRIDENT_MAX_MESH_CACHE_TRIANGLES`. The values in `render.yaml` are
+  unmeasured guesses. An existing Render service does not pick them up from
+  that file; add them in its dashboard.
+- **The server refuses what it cannot read.** A request with no usable body
+  length gets a 400 or 411, never a default design. So does an unknown printer
+  or mode, a nozzle outside 0.1-1.2 mm, a radius or height under 1 mm, or a
+  curve over 256 points. Twist is limited to 3 turns (6 inside a zone).
 
 To run it locally instead — the mode this is actually designed for:
 
@@ -1044,6 +1088,7 @@ Sorted roughly by what they protect:
 | `test_issue_severity.py` | that every machine-safety message is explicitly classified, so a reword cannot silently downgrade a risk to a note |
 | `test_report_extra_issues.py` | that scope warnings reach the visible report, not just a count |
 | `test_base_fan_curve.py`, `test_fan_off_layers.py`, `test_radius_speed.py`, `test_profile_spiral_zones.py` | cooling curves, fan timing, radius-based speed, zone overrides |
+| `test_static_allowlist.py` | which files the server will hand out: the app's own assets are served; source, docs, directory listings and path tricks are 404 |
 | `test_viewer_search_index.py` | the control-search index the UI (and the warning rows' **Show setting**) rely on |
 | `test_phase_integration.py` | **cross-component** — see below |
 
@@ -1075,6 +1120,7 @@ read either one.
 ```
 generate.py                     CLI entry point
 serve.py                        static file server + JSON API for the browser app
+landing/                        optional landing page served at "/" (index.html, css/, js/, assets/)
 Dockerfile                      production deployment image (bundles OrcaSlicer for hosted hybrid mode)
 .dockerignore                   keeps dev-only files out of that image
 render.yaml                     Render blueprint (Docker runtime + the two hybrid resource-gate env vars)

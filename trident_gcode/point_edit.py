@@ -37,7 +37,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .paths import PathPoint, _tri
+from .paths import PathPoint, _tri, recompute_gap_tilt
 
 TWO_PI = 2.0 * math.pi
 
@@ -212,11 +212,20 @@ def apply_point_edits(
     ffd: FFDSpec | None = None,
     smooth: SmoothSpec | None = None,
     radial_push: RadialPushSpec | None = None,
+    z_limit: float | None = None,
+    closed_rings: bool = False,
 ) -> list[PathPoint]:
     """Post-slice point-edit stack. Returns ``pts`` unchanged (same object)
     when no deforming modifier is active, so default output stays
     byte-identical. Otherwise returns a NEW list of NEW PathPoints (the input
     is never mutated) with gap/tilt recomputed from the edited geometry.
+
+    ``z_limit`` (the printer's z_amp_max) caps the Z displacement FFD may ask
+    for, |dz * strength|. dx/dy are not affected. ``closed_rings`` says each
+    block of points_per_turn is a closed contour (a slice stack), so Smooth
+    wraps its neighbours within the ring; on a continuous spiral (False) the
+    neighbours are the path neighbours -- wrapping there would average with a
+    point a whole layer higher.
     """
     if ffd is None and smooth is None and radial_push is None:
         return pts
@@ -241,7 +250,11 @@ def apply_point_edits(
             dx, dy, dz = _ffd_sample(ffd.cage, theta, t)
             xs[i] += dx * g
             ys[i] += dy * g
-            zs[i] += dz * g
+            mz = dz * g
+            if z_limit is not None:
+                cap = z_limit if z_limit > 0.0 else 0.0    # NaN -> 0
+                mz = max(-cap, min(cap, mz))
+            zs[i] += mz
 
     # ---- Point Radial Push: displace along the point's OWN radial dir -----
     if radial_push is not None and radial_push.amp_mm != 0.0:
@@ -268,10 +281,15 @@ def apply_point_edits(
                 g = gates[i]
                 if g == 0.0:
                     continue
-                turn0 = (i // ppt) * ppt
-                turn_len = min(ppt, n - turn0)
-                lo = i - 1 if i - 1 >= turn0 else turn0 + turn_len - 1
-                hi = i + 1 if i + 1 < turn0 + turn_len else turn0
+                if closed_rings:
+                    turn0 = (i // ppt) * ppt
+                    turn_len = min(ppt, n - turn0)
+                    lo = i - 1 if i - 1 >= turn0 else turn0 + turn_len - 1
+                    hi = i + 1 if i + 1 < turn0 + turn_len else turn0
+                elif 0 < i < n - 1:
+                    lo, hi = i - 1, i + 1
+                else:
+                    lo = hi = i                 # ends of the path stay put
                 bx = (xs[lo] + xs[hi]) / 2.0
                 by = (ys[lo] + ys[hi]) / 2.0
                 bz = (zs[lo] + zs[hi]) / 2.0
@@ -304,15 +322,7 @@ def apply_point_edits(
                     nzs[i] += (bz2 - zs[i]) * f2
             xs, ys, zs = nxs, nys, nzs
 
-    out = [PathPoint(xs[i], ys[i], zs[i]) for i in range(n)]
-    for i, p in enumerate(out):
-        if i >= ppt:
-            prev = out[i - ppt]
-            p.gap = p.z - prev.z
-            dr = math.hypot(p.x, p.y) - math.hypot(prev.x, prev.y)
-            vgap = max(p.gap, 0.01)
-            p.tilt = math.atan2(dr, vgap)
-        else:
-            p.gap = None
-            p.tilt = None
+    out = [PathPoint(xs[i], ys[i], zs[i], speed_scale=p.speed_scale,
+                     ox=p.ox, oy=p.oy) for i, p in enumerate(pts)]
+    recompute_gap_tilt(out, ppt)
     return out

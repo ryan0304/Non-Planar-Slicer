@@ -18,6 +18,7 @@ Fixtures live in tools/fixtures/meshes/ (see README.md there).
 from __future__ import annotations
 
 import math
+import tempfile
 import sys
 from pathlib import Path
 
@@ -25,7 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tools" / "fixtures" / "meshes"
 sys.path.insert(0, str(ROOT))
 
-from trident_gcode.mesh import load_stl, mesh_bounds
+from trident_gcode.mesh import (analyze_vase_compatibility, load_stl,
+                                mesh_bounds, slice_outer_loop, stitch_chains)
+from trident_gcode.profile_stack import top_contour_from_mesh
+from trident_gcode.stl_export import contours_to_mesh, write_binary_stl
 
 
 _FAILURES: list[str] = []
@@ -206,7 +210,110 @@ def test_repo_example_meshes_unaffected():
               f"examples/{name}: mesh_bounds is finite", f"{lo} {hi}")
 
 
+def _cylinder(n=48, r=20.0, h=5.0):
+    ring = [(r * math.cos(2 * math.pi * i / n), r * math.sin(2 * math.pi * i / n))
+            for i in range(n)]
+    return contours_to_mesh([ring, ring], [0.0, h])
+
+
+def test_every_single_missing_triangle():
+    tris = _cylinder()
+    whole = slice_outer_loop(tris, 2.5)
+    check(whole is not None and len(whole) == 97 and whole[0] == whole[-1],
+          "intact cylinder still yields one closed loop", str(whole and len(whole)))
+    check(analyze_vase_compatibility(tris)["compatible"],
+          "intact cylinder is still vase compatible")
+    silent, flagged = [], 0
+    for k in range(len(tris)):
+        holed = tris[:k] + tris[k + 1:]
+        loop = slice_outer_loop(holed, 2.5)
+        if k >= 96:     # a cap triangle never crosses the mid-height plane
+            if loop != whole:
+                silent.append(k)
+            continue
+        check_v = analyze_vase_compatibility(holed)
+        try:
+            top_contour_from_mesh(holed, 60, z=2.5)
+            raised = False
+        except ValueError as e:
+            raised = "not closed" in str(e)
+        if (loop is None and raised and not check_v["compatible"]
+                and any("does not close" in n for n in check_v["notes"])):
+            flagged += 1
+        else:
+            silent.append(k)
+    check(flagged == 96 and not silent,
+          "every missing wall triangle is reported, never silently cut",
+          "flagged=%d silent=%s" % (flagged, silent[:10]))
+
+
+def test_both_ends_and_small_gaps():
+    square = [((0, 0), (10, 0)), ((10, 0), (10, 10)), ((10, 10), (0, 10)),
+              ((0, 10), (0, 0))]
+    closed, opened = stitch_chains(square)
+    check(closed == [[(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]] and not opened,
+          "closed loop point order is unchanged", str(closed))
+    closed, opened = stitch_chains(square[1:3] + square[:1])
+    check(not closed and len(opened) == 1 and len(opened[0]) == 4,
+          "a broken outline is one whole open chain, from both ends", str(opened))
+    nudged = square[:3] + [((0, 10), (0.01, 0.0))]
+    closed, opened = stitch_chains(nudged)
+    check(len(closed) == 1 and not opened, "a 0.01 mm gap still closes", str(opened))
+
+
+def _expect_load_error(data: bytes, label: str, needle: str) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "t.stl"
+        path.write_bytes(data)
+        try:
+            got = load_stl(str(path))
+            check(False, label, "loaded %d triangles" % len(got))
+        except ValueError as e:
+            check(needle in str(e), label, str(e))
+        except Exception as e:  # noqa: BLE001 -- the point is the type
+            check(False, label, "%s: %s" % (type(e).__name__, e))
+
+
+def _ascii(*facets) -> str:
+    return "solid my vertex part\n" + "".join(
+        "facet normal 0 0 1\nouter loop\n"
+        + "".join("vertex %s\n" % v for v in f)
+        + "endloop\nendfacet\n" for f in facets) + "endsolid my vertex part\n"
+
+
+def test_malformed_stl_is_rejected():
+    good = ("0 0 0", "10 0 0", "0 10 10")
+    binary = write_binary_stl(_cylinder())
+    _expect_load_error(binary[:-20], "truncated binary STL", "truncated")
+    _expect_load_error(binary[:80] + b"\xff\xff\xff\xff" + binary[84:],
+                       "absurd triangle count", "truncated")
+    _expect_load_error(_ascii(("1.2.3 0 0",) + good[1:], good).encode(),
+                       "unparseable ASCII vertex", "unreadable")
+    _expect_load_error(_ascii(("1,5 0 0",) + good[1:], good).encode(),
+                       "comma decimal ASCII vertex", "unreadable")
+    _expect_load_error(_ascii(good[:2], good).encode(), "two-vertex facet", "not 3")
+    _expect_load_error(_ascii(good, good).encode()[:-40], "ASCII cut short", "truncated")
+    with tempfile.TemporaryDirectory() as tmp:
+        for label, data, count in (
+                ("uppercase ASCII loads", _ascii(good).upper().encode(), 1),
+                ("leading + and BOM load",
+                 b"\xef\xbb\xbf" + _ascii(("+1.0 0 0",) + good[1:]).encode(), 1),
+                ("binary with trailing bytes still loads", binary + b"\0\0", 192),
+                ("binary with a 'solid' header loads",
+                 write_binary_stl(_cylinder(), b"solid x"), 192)):
+            path = Path(tmp) / "g.stl"
+            path.write_bytes(data)
+            try:
+                got = len(load_stl(str(path)))
+            except ValueError as e:
+                got = str(e)
+            check(got == count, label, str(got))
+
+
 def main() -> int:
+    test_every_single_missing_triangle()
+    test_both_ends_and_small_gaps()
+    test_malformed_stl_is_rejected()
     test_valid_control_mesh_still_loads()
     test_nan_binary_rejected()
     test_inf_binary_rejected()

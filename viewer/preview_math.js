@@ -57,8 +57,8 @@
   // reasoning as AMP_MAX above: these are machine limits, so they arrive from
   // the profile (serve.py's amp_ceiling / loop_row_ceiling, surfaced as
   // loop_up_max / loop_row_max on /api/printers) and are never module
-  // constants. `hasProbe` matters because loop_fabric.py gates part of its
-  // wave clamp on it. The bootstrap values are the Trident's and only stand
+  // constants. The clamps apply on every printer, probed or not, as in
+  // loop_fabric.py; `hasProbe` is only reported. The bootstrap values are the Trident's and only stand
   // until /api/printers resolves; the preview does not run before then.
   // LOOP_MIN is _parse_loop_spec's FLOOR, served as loop_min_mm. It is not a
   // machine limit -- it is build_loop_fabric's own `max(0.5, row_mm)` -- but it
@@ -367,8 +367,13 @@
   // Mirrors trident_gcode/point_edit.py's apply_point_edits() point-for-point:
   // gate = mask*protection computed once per point, then FFD, then Radial
   // Push, then Smooth (same order, same clamps, same theta/t derivation).
-  function applyPointEditsPreview(design, allPos, totalPoints, pointsPerTurn){
+  // opts.closedRings: the points are a contour stack (Wrap around mode), so
+  // Smooth wraps within a ring; on a spiral it uses the path neighbours.
+  // opts.ffdCage: a full [dx,dy,dz] cage. The panel only makes radial ones
+  // (dz = 0); this lets tests drive the Z cap.
+  function applyPointEditsPreview(design, allPos, totalPoints, pointsPerTurn, opts){
     if(!pointEditActive(design)) return;
+    opts = opts || {};
     var n = totalPoints, ppt = Math.max(1, pointsPerTurn);
     // Un-pack world-space -> printer-space parallel arrays: worldX=printerX,
     // worldY=printerZ(height) -- see generatePreview()'s wx/wy/wz. worldZ is
@@ -393,15 +398,25 @@
     }
 
     if(design.point_ffd_enable && design.point_ffd_grid){
-      var cage = buildFFDCageFromGrid(design.point_ffd_grid);
+      var cage = opts.ffdCage || buildFFDCageFromGrid(design.point_ffd_grid);
       var ffdStrength = design.point_ffd_strength != null ? design.point_ffd_strength : 1.0;
+      // |dz * strength| may not exceed the printer's z_amp_max, applied to the
+      // cage cells and again per point, as serve.py and point_edit.py do.
+      var zCapFFD = AMP_MAX;
+      if(ffdStrength > 0){
+        var cellCap = zCapFFD / ffdStrength;
+        cage = cage.map(function(row){ return row.map(function(c){
+          return [c[0], c[1], Math.max(-cellCap, Math.min(cellCap, c[2]))];
+        }); });
+      }
       for(i = 0; i < n; i++){
         var gf = gates[i] * ffdStrength;
         if(gf === 0) continue;
         var t1 = i / Math.max(n-1, 1);
         var theta1 = TWO_PI * ((i % ppt) / ppt);
         var d = ffdSample(cage, theta1, t1);
-        px[i] += d[0]*gf; py[i] += d[1]*gf; pz[i] += d[2]*gf;
+        px[i] += d[0]*gf; py[i] += d[1]*gf;
+        pz[i] += Math.max(-zCapFFD, Math.min(zCapFFD, d[2]*gf));
       }
     }
 
@@ -430,10 +445,17 @@
           for(i = 0; i < n; i++){
             var gs = gates[i];
             if(gs === 0) continue;
-            var turn0 = Math.floor(i/ppt) * ppt;
-            var turnLen = Math.min(ppt, n - turn0);
-            var lo = (i - 1 >= turn0) ? i - 1 : turn0 + turnLen - 1;
-            var hi = (i + 1 < turn0 + turnLen) ? i + 1 : turn0;
+            var lo, hi;
+            if(opts.closedRings){
+              var turn0 = Math.floor(i/ppt) * ppt;
+              var turnLen = Math.min(ppt, n - turn0);
+              lo = (i - 1 >= turn0) ? i - 1 : turn0 + turnLen - 1;
+              hi = (i + 1 < turn0 + turnLen) ? i + 1 : turn0;
+            } else if(i > 0 && i < n - 1){
+              lo = i - 1; hi = i + 1;
+            } else {
+              lo = hi = i;                 // the ends of the path stay put
+            }
             var bx = (px[lo] + px[hi]) / 2, by = (py[lo] + py[hi]) / 2, bz = (pz[lo] + pz[hi]) / 2;
             var hasT = (i - ppt >= 0 && i + ppt < n);
             var bx2, by2, bz2;
@@ -716,11 +738,11 @@
     if(mode === 'spike'){
       // Spikes stand ABOVE the line, so only (loopH - rowMm) is exposed to a
       // trailing probe; a probe-less machine rides free here.
-      if(LOOP_HAS_PROBE && (loopH - rowMm) > zCap){
+      if((loopH - rowMm) > zCap){
         loopH = rowMm + zCap;
         zClamped = true;
       }
-      if(waveAmp > 0.0 && LOOP_HAS_PROBE && (loopH - rowMm) + 2.0 * waveAmp > zCap){
+      if(waveAmp > 0.0 && (loopH - rowMm) + 2.0 * waveAmp > zCap){
         waveAmp = Math.max(0.0, (zCap - (loopH - rowMm)) / 2.0);
         zClamped = true;
       }
@@ -731,7 +753,7 @@
         rowMm = Math.min(rowMm, Math.max(loopH - 0.3, 0.4));
         zClamped = true;
       }
-      if(waveAmp > 0.0 && LOOP_HAS_PROBE && loopH + 2.0 * waveAmp > zCap){
+      if(waveAmp > 0.0 && loopH + 2.0 * waveAmp > zCap){
         waveAmp = Math.max(0.0, (zCap - loopH) / 2.0);
         zClamped = true;
       }
@@ -1008,7 +1030,7 @@
     var layerHeight = design.layer_height;
     var lw = (typeof design.line_width === 'number' && design.line_width > 0)
       ? design.line_width
-      : Math.round((design.nozzle || 0.4) * 1.125 * 1000) / 1000;  // serve.py:729-730
+      : Math.round((parseFloat(design.nozzle) || 0.4) * 1.125 * 1000) / 1000;  // serve.py:729-730
     var firstLayerSquish = Math.min(Math.max(
       (design.first_layer_height > 0)
         ? design.first_layer_height / Math.max(layerHeight, 1e-6)
@@ -1033,8 +1055,109 @@
   // otherwise the swap of two axes (Y-up <- Z-up) is a reflection, and any
   // chiral geometry (e.g. xy_twist) would preview mirrored from what prints.
   // parseGcode() in viewer.js uses the identical transform; see its comment.
+  // The server spaces a mesh ring's points evenly along its PERIMETER
+  // (mesh.resample_closed), so ring index j -- which drives texture, waves and
+  // cage -- is not the angle. getMeshContourStack() rings are even in angle;
+  // re-space them the server's way.
+  function arcResample(ring){
+    if(!ring) return null;
+    var n = ring.length, len = [], total = 0, i;
+    for(i = 0; i < n; i++){
+      var a = ring[i], b = ring[(i+1) % n];
+      len.push(Math.hypot(b[0]-a[0], b[1]-a[1]));
+      total += len[i];
+    }
+    if(!(total > 0)) return null;
+    var out = [], seg = 0, acc = 0;
+    for(var k = 0; k < n; k++){
+      var want = total * k / n;
+      while(acc + len[seg] < want && seg < n-1){ acc += len[seg]; seg++; }
+      var f = len[seg] > 0 ? (want - acc) / len[seg] : 0;
+      var p = ring[seg], q = ring[(seg+1) % n];
+      out.push([p[0] + f*(q[0]-p[0]), p[1] + f*(q[1]-p[1])]);
+    }
+    return out;
+  }
+  // [x, y] at height fraction t and ring parameter a (2*pi = once round),
+  // interpolated between the nearest resolved rings; null if none resolved.
+  function arcStackAt(rings, t, a){
+    var ft = Math.max(0, Math.min(1, t)) * (rings.length - 1);
+    var lo = Math.floor(ft), hi = Math.ceil(ft);
+    while(lo >= 0 && !rings[lo]) lo--;
+    while(hi < rings.length && !rings[hi]) hi++;
+    if(lo < 0) lo = hi;
+    if(hi >= rings.length) hi = lo;
+    if(lo < 0 || lo >= rings.length) return null;
+    var w = hi > lo ? (ft - lo) / (hi - lo) : 0;
+    var p = _meshArcPoint(rings[lo], a), q = _meshArcPoint(rings[hi], a);
+    return [p[0] + w*(q[0]-p[0]), p[1] + w*(q[1]-p[1])];
+  }
+  function _meshArcPoint(ring, a){
+    var n = ring.length;
+    var u = (((a % TWO_PI) + TWO_PI) % TWO_PI) / TWO_PI * n;
+    var i = Math.floor(u) % n, j = (i+1) % n, f = u - Math.floor(u);
+    return [ring[i][0] + f*(ring[j][0]-ring[i][0]), ring[i][1] + f*(ring[j][1]-ring[i][1])];
+  }
+
+  // Same rules as serve.py's _parse_cage: a wrong shape is ignored, every
+  // value is limited to 0.5..1.5 and anything non-numeric counts as 1.0.
+  function serverCage(raw){
+    if(!Array.isArray(raw) || raw.length < 2 || raw.length > 9) return null;
+    var cols = Array.isArray(raw[0]) ? raw[0].length : 0;
+    if(cols < 3 || cols > 16) return null;
+    var out = [];
+    for(var i = 0; i < raw.length; i++){
+      if(!Array.isArray(raw[i]) || raw[i].length !== cols) return null;
+      out.push(raw[i].map(function(v){
+        return Math.max(0.5, Math.min(1.5, numOr(v, 1.0)));
+      }));
+    }
+    return out;
+  }
+
+  // Smallest wall radius the shape, cage and ovality leave at height t, as a
+  // fraction of the nominal radius. Mirrors serve.py's _shape_min_factor().
+  function wallMinFactor(design, t){
+    var fn = design.shape === 'star'
+      ? starShape(1, Math.round(design.star_points || 5), numOr(design.star_depth, 0.35))
+      : design.shape === 'square' ? superellipseShape(1, 4.0) : circleShape(1);
+    var cage = serverCage(design.cage), low = Infinity;
+    for(var k = 0; k < 240; k++){
+      var th = TWO_PI * k / 240;
+      low = Math.min(low, fn(th) * (cage ? cageScale(cage, th, t) : 1.0));
+    }
+    return low * (1.0 - Math.min(Math.abs(design.ovality || 0), 0.4));
+  }
+
+  // The floor of paths.floor_z(): no turn may sink into the one below, nor the
+  // first into the surface under it. Raises zs[] in place, never touches XY.
+  // A point below the bed plate is left where it is: the server refuses that
+  // design, so the draft must not move it somewhere printable.
+  //   o.ppt, o.lh, o.surface, o.start (first wall sample), o.noms (unmodulated
+  //   Z for contour-stack walls, else null), o.tol
+  function applyDraftFloor(zs, o){
+    var res = { raised: [], belowBed: 0 };
+    var gapMin = (1.0 - _MAX_AMP_STEP) * o.lh;
+    for(var i = 0; i < zs.length; i++){
+      var z = zs[i];
+      if(z < -1e-6){ res.belowBed++; continue; }
+      if(i < o.start) continue;
+      var limit = o.surface;
+      if(i - o.start >= o.ppt){
+        var gap = gapMin;
+        if(o.noms) gap = Math.min(gap, Math.max(o.noms[i] - o.noms[i - o.ppt], 0));
+        limit = zs[i - o.ppt] + gap;
+      }
+      if(z < limit - o.tol){ zs[i] = limit; res.raised.push(i); }
+    }
+    return res;
+  }
+
   function generatePreview(design, baseSpec){
     var spec = baseSpec || { base_layers: 0, brim: 0 };
+    window.__previewFloored = 0;
+    window.__previewBelowBed = 0;
+    design = Object.assign({}, design, { cage: serverCage(design.cage) });
 
     // Bed centre: prefer an explicit per-design override (set by designer.js
     // from the /api/printers response), else fall back to the last printer
@@ -1049,7 +1172,7 @@
     var radius = design.radius;
     var shapeFn;
     if(design.shape === 'star'){
-      shapeFn = starShape(radius, Math.round(design.star_points || 5), design.star_depth || 0.35);
+      shapeFn = starShape(radius, Math.round(design.star_points || 5), numOr(design.star_depth, 0.35));
     } else if(design.shape === 'square'){
       shapeFn = superellipseShape(radius, 4.0);
     } else {
@@ -1083,6 +1206,7 @@
       // height, which is what the server slices when it cannot stretch.
       if(meshStack && !(height > 0)) height = meshStack.heightMm;
     }
+    var arcRings = (meshStack && meshStack.rings) ? meshStack.rings.map(arcResample) : null;
     var zWaves = Math.round(design.z_waves);
     var xyTwist = design.xy_twist || 0;
     var zTwist = design.z_twist || 0;
@@ -1235,7 +1359,7 @@
         window.__previewWallMeta = null;
         var fabric = buildLoopFabricPreview(design, lf, radiusAt, height,
                                             layerHeight, firstLayerSquish,
-                                            design.nozzle,
+                                            parseFloat(design.nozzle),
                                             !!spec.mesh_base_active, fabricBaseZ);
         // Resolved fabric stats for the UI/tests: the numbers the print will
         // ACTUALLY use after every clamp, not the ones sitting in the panel.
@@ -1263,6 +1387,24 @@
     // preview draws the wall + solid base disks only. `brimLoops` above feeds
     // only the adhesion/s0 math (matching the server); spec.skirt is not
     // consulted at all.
+    // ---- parametric hybrid base (hybrid.py build_hybrid_print) ------------
+    // Everything is measured on the whole object: Z = one layer + t*height.
+    // Below the seam only the base's outline is drawn (no texture, no waves,
+    // no disks); the wall ends with one level turn.
+    var hyb = null;
+    if(spec.hybrid_base && !spec.mesh_base_active && !spec.mesh_texture_active){
+      var nb = Math.max(2, Math.round(design.hybrid_base_height / layerHeight));
+      var seam = nb * layerHeight;
+      if(seam < height){
+        var nUp = Math.max(1, Math.round((height - seam) / layerHeight));
+        hyb = { nb: nb, nUp: nUp, seam: seam, s: (seam - layerHeight) / height,
+                k: Math.max(nUp - 1, 1) * layerHeight / height };
+        hyb.tTop = hyb.s + (nUp - 1) * layerHeight / height;
+        baseLayers = 0;
+        wallOff = baseZ = layerHeight;
+      }
+    }
+
     var baseSegs = [];
     // Ovality is computed here (once) because the base disks need it too --
     // the wall loop below reuses this same `ov`, not a second clamp.
@@ -1303,17 +1445,28 @@
     // Radial pattern.
     var patternName = design.pattern || '';
     var patternFn = patternName ? R_PATTERNS[patternName] : null;
-    var patternAmp = design.pattern_amp || 1.0;
+    var patternAmp = numOr(design.pattern_amp, 1.0);
     var patternWaves = Math.round(design.pattern_waves || 12);
-    var patternBands = design.pattern_bands || 6;
+    var patternBands = numOr(design.pattern_bands, 6);
     var patternTwist = design.pattern_twist || 0;
     var patternPhase = design.pattern_phase || 0;
-    var patternFadeIn = design.pattern_fade_in || 0.10;
-    var patternFadeOut = design.pattern_fade_out || 0;
+    // serve.py clamps both fades to 0..0.5; 0 is a value, not "unset".
+    var patternFadeIn = Math.max(0, Math.min(numOr(design.pattern_fade_in, 0.10), 0.5));
+    var patternFadeOut = Math.max(0, Math.min(numOr(design.pattern_fade_out, 0), 0.5));
     var patternAlternate = !!design.pattern_alternate;
 
     var pointsPerTurn = MESH_RING_PPT;   // half the server's 240 -- resolution for speed
     var turns = height / layerHeight;
+    // Contour-stack walls (profile_spiral.py): a whole number of rings, the
+    // last one level. Wrap around rings sit half a layer up.
+    // (A mesh that cannot be sliced live falls back to the parametric spiral.)
+    var stackWall = !!(meshStack || spec.mesh_base_active);
+    var rings = 0;
+    if(stackWall){
+      rings = Math.max(1, Math.round(height / layerHeight));
+      turns = rings;
+    }
+    if(hyb) turns = hyb.nb + hyb.nUp - 1;
     var totalSteps = Math.max(2, Math.round(turns * pointsPerTurn));
 
     // Pre-allocate output: the base disk segments built above go first, then
@@ -1322,6 +1475,31 @@
     var out = new Float32Array(baseFloatCount + totalSteps * 6);
     for(var bi = 0; bi < baseFloatCount; bi++) out[bi] = baseSegs[bi];
     var amps = new Float32Array(totalSteps + 1);  // rate-limited amplitudes
+    var zs = new Float64Array(totalSteps + 1);     // final Z per sample
+    var noms = (stackWall || hyb) ? new Float64Array(totalSteps + 1) : null;
+
+    // Accumulated xy-twist in radians at height fraction t (the zone loop
+    // below computes the same thing inline for the current sample).
+    function twistAt(t){
+      var turnsAt = xyTwist * t;
+      for(var q = 0; zones && q < zones.length; q++){
+        if(zones[q].xy_twist != null){
+          turnsAt += (zones[q].xy_twist - xyTwist) * zoneTwistIntegral(zones[q], t);
+        }
+      }
+      return turnsAt * TWO_PI;
+    }
+    // Hybrid: the wave is baked per wall ring and starts from zero at the
+    // seam, growing by at most the per-turn limit (hybrid.py _build_wall).
+    var hybAmps = null;
+    if(hyb){
+      hybAmps = [0];
+      var step = _MAX_AMP_STEP * layerHeight;
+      for(var m = 1; m < hyb.nUp; m++){
+        var want = ampFn(hyb.s + m * layerHeight / height);
+        hybAmps[m] = Math.min(Math.max(want, hybAmps[m-1] - step), hybAmps[m-1] + step);
+      }
+    }
 
     // Layout of the wall segment run inside `out` (== window.previewPositions
     // once showPreview() adopts it), published so viewer.js can slice a ring
@@ -1342,7 +1520,9 @@
     // fabric: the fabric branch above already returned. Sites really are dots
     // on a spiral, so the site-dot rendering is the right one for them.
     var wantSites = design.pattern === 'loops';
-    var wantPointEdit = pointEditActive(design);
+    // The server ignores point edits over a planar base (STL or parametric).
+    var wantPointEdit = pointEditActive(design) &&
+      !spec.mesh_base_active && !spec.hybrid_base;
     var allPos = (wantSites || wantPointEdit) ? new Float32Array((totalSteps + 1) * 3) : null;
 
     // Zone Overrides: height-band regions generated with a different texture
@@ -1350,7 +1530,8 @@
     // above, mirroring paths.py exactly). null when no zone would actually
     // do anything -- the loop below then takes the exact same path as
     // before this feature existed.
-    var zones = activeZones(design);
+    // ...and ignores zone overrides in "Wrap around" (mesh texture) mode.
+    var zones = spec.mesh_texture_active ? null : activeZones(design);
     window.__zonePreviewBands = zones ? zones.map(function(z){
       return { y0: wallOff + z.t_lo * height, y1: wallOff + z.t_hi * height,
                b: Math.min(z.blend, (z.t_hi - z.t_lo) / 2) * height,
@@ -1362,7 +1543,7 @@
     // blend-less shape here -- no "b" field -- so the render layer can never
     // draw them with the same ramped, active-zone look and mislead the user
     // into thinking an inert zone is doing something.
-    var allZones = design.zone_overrides;
+    var allZones = spec.mesh_texture_active ? null : design.zone_overrides;
     var inert = allZones ? allZones.filter(function(z){
       return z && z.enabled && !zoneHasOverride(z) &&
              typeof z.t_lo === 'number' && typeof z.t_hi === 'number' && z.t_hi > z.t_lo;
@@ -1372,6 +1553,25 @@
                ci: (z.color_idx | 0) };
     }) : null;
 
+    // A contour ring's untextured, untwisted outline, for its normals.
+    function outlineAt(a, t){
+      var ringXY = arcRings ? arcStackAt(arcRings, t, a) : null;
+      if(ringXY) return ringXY;
+      var r = meshStack ? _meshStackRadiusAt(meshStack, t, a) : null;
+      if(!(r !== null && r > 0)) r = shapeFn(a) * radFn(t);
+      var x = r * Math.cos(a), y = r * Math.sin(a);
+      if(meshBlend && meshBlend.blendHeightMm > 0){
+        var tb = t * height / meshBlend.blendHeightMm;
+        if(tb < 1.0){
+          var w = _meshBlendWeight(Math.max(0, tb), meshBlend.intensity);
+          var m = _meshRingXYAt(meshBlend.ring, a);
+          x = m[0] + w * (x - m[0]);
+          y = m[1] + w * (y - m[1]);
+        }
+      }
+      return [x, y];
+    }
+
     var prevX = 0, prevY = 0, prevZ = 0;
     var outIdx = baseFloatCount;   // wall segments start after the base disks'
 
@@ -1380,6 +1580,15 @@
       var t = s;                       // height fraction
       var phi = turns * TWO_PI * s;    // total swept angle
       var theta = phi % TWO_PI;        // angle around this loop
+      var turnF = turns * s;
+      if(rings) t = Math.min(1, turnF / Math.max(rings - 1, 1));
+      var inWall = true, wallU = 0, wallTurn = 0;
+      if(hyb){
+        t = Math.min(turnF * layerHeight / height, hyb.tTop);
+        wallTurn = turnF - (hyb.nb - 1);
+        inWall = wallTurn >= -1e-9;
+        wallU = Math.max(0, Math.min(1, (t - hyb.s) / hyb.k));
+      }
 
       // Rotate cross-section outline for twisted column.
       var shapeAngle = theta - xyTwist * TWO_PI * t;
@@ -1400,6 +1609,18 @@
       // The silhouette curve (radFn) is deliberately NOT applied here: it is
       // a radius_envelope on a parametric shape, and stack_from_mesh's output
       // goes into build_profile_spiral without one.
+      // A contour-stack wall (mesh modes, hybrid) is walked by RING INDEX, as
+      // profile_spiral.py does: the twist turns each ring, so the point's bed
+      // angle is the ring angle plus the twist. Floor, point edits and "one
+      // turn below" all follow the ring.
+      var twist = theta - shapeAngle;
+      if(stackWall || hyb){
+        shapeAngle = phi % TWO_PI;
+        theta = shapeAngle + twist;
+      }
+      // A mesh stack carries its cage, texture and waves round with the ring;
+      // the spiral and the parametric hybrid keep them at the bed angle.
+      var ringAngle = stackWall ? shapeAngle : theta;
       var r;
       var rMesh = meshStack ? _meshStackRadiusAt(meshStack, t, shapeAngle) : null;
       if(rMesh !== null && rMesh > 0){
@@ -1414,9 +1635,10 @@
       // Applies to parametric AND loops-fabric designs (both honor it
       // server-side); STL mode is generated from an uploaded mesh.
       if(design.cage && design.cage.length >= 2){
-        r *= cageScale(design.cage, theta, t);
+        r *= cageScale(design.cage, ringAngle, t);
       }
 
+      var rPre = r;     // the outline before any texture
       // Radial surface texture, crossfaded against any active zone's own
       // pattern/depth/twist (mirrors paths.py's spiral_path() zone branch
       // exactly, INCLUDING the max(1, sum-of-weights) normalization that
@@ -1427,23 +1649,27 @@
         var w = zoneWeight(z, t);
         return w > 0.0 && (z.pattern || z.pattern_amp != null || z.pattern_twist != null);
       }) : null;
-      if(!activeHere || !activeHere.length){
+      // Hybrid: no texture on the base, and it grows out of the seam.
+      var seamFade = hyb ? fadeEnvelope(wallU, patternFadeIn, 0) : 1.0;
+      if(!inWall){
+        // planar base: plain outline
+      } else if(!activeHere || !activeHere.length){
         if(patternFn){
-          var a = patternWaves * theta + TWO_PI * (patternTwist * t + patternPhase);
+          var a = patternWaves * ringAngle + TWO_PI * (patternTwist * t + patternPhase);
           if(patternAlternate && Math.floor(phi / TWO_PI) % 2 === 1){
             a += Math.PI;        // odd turns swing the opposite way
           }
           var b = TWO_PI * patternBands * t;
-          var env = fadeEnvelope(t, patternFadeIn, patternFadeOut);
+          var env = fadeEnvelope(t, patternFadeIn, patternFadeOut) * seamFade;
           r += patternAmp * env * patternFn(a, b);
         }
       } else {
-        var a2 = patternWaves * theta + TWO_PI * (patternTwist * t + patternPhase);
+        var a2 = patternWaves * ringAngle + TWO_PI * (patternTwist * t + patternPhase);
         if(patternAlternate && Math.floor(phi / TWO_PI) % 2 === 1){
           a2 += Math.PI;
         }
         var b2 = TWO_PI * patternBands * t;
-        var env2 = fadeEnvelope(t, patternFadeIn, patternFadeOut);
+        var env2 = fadeEnvelope(t, patternFadeIn, patternFadeOut) * seamFade;
         var normHere = 1.0, wsumHere = 0.0;
         for(var wi = 0; wi < activeHere.length; wi++){
           wsumHere += zoneWeight(activeHere[wi], t);
@@ -1458,7 +1684,7 @@
           var fn2 = name2 ? R_PATTERNS[name2] : null;
           var a2z = a2;
           if(z2.pattern_twist != null && z2.pattern_twist !== patternTwist){
-            a2z = patternWaves * theta + TWO_PI * (z2.pattern_twist * t + patternPhase);
+            a2z = patternWaves * ringAngle + TWO_PI * (z2.pattern_twist * t + patternPhase);
             if(patternAlternate && Math.floor(phi / TWO_PI) % 2 === 1){
               a2z += Math.PI;
             }
@@ -1469,9 +1695,23 @@
         r += add;
       }
 
-      // Printer XY (centred on origin).
-      var px = r * Math.cos(theta);
-      var py = r * Math.sin(theta);
+      // Printer XY (centred on origin). profile_spiral.py pushes texture out
+      // along the ring's own NORMAL, so there the outline is placed first and
+      // the displacement added after the seam blend.
+      var alongNormal = (stackWall || !!hyb) && r !== rPre;
+      var px = (alongNormal ? rPre : r) * Math.cos(theta);
+      var py = (alongNormal ? rPre : r) * Math.sin(theta);
+      // Wrap around: the point is the mesh ring's own j-th point, turned.
+      var ringPt = arcRings ? arcStackAt(arcRings, t, shapeAngle) : null;
+      if(ringPt){
+        var cs = (design.cage && design.cage.length >= 2)
+          ? cageScale(design.cage, shapeAngle, t) : 1.0;
+        var rest = alongNormal ? 0 : r - rPre;
+        var ang = Math.atan2(ringPt[1], ringPt[0]);
+        var ox = ringPt[0] * cs + rest * Math.cos(ang), oy = ringPt[1] * cs + rest * Math.sin(ang);
+        px = ox * Math.cos(twist) - oy * Math.sin(twist);
+        py = ox * Math.sin(twist) + oy * Math.cos(twist);
+      }
 
       // Mesh-hybrid seam blend: ease from the mesh's own outline (ring 0,
       // exact) toward this parametric point over Blend height mm, at the
@@ -1485,10 +1725,28 @@
         var tBlend = heightAboveSeam / meshBlend.blendHeightMm;
         if(tBlend < 1.0){
           var wBlend = _meshBlendWeight(Math.max(0, tBlend), meshBlend.intensity);
-          var meshXY = _meshRingXYAt(meshBlend.ring, theta);
+          // The server twists the blended ring as a whole, so the mesh side
+          // is sampled at the untwisted angle and turned with it.
+          var tw = twist;
+          var meshXY = _meshRingXYAt(meshBlend.ring, shapeAngle);
+          if(tw !== 0){
+            meshXY = [meshXY[0] * Math.cos(tw) - meshXY[1] * Math.sin(tw),
+                      meshXY[0] * Math.sin(tw) + meshXY[1] * Math.cos(tw)];
+          }
           px = meshXY[0] + wBlend * (px - meshXY[0]);
           py = meshXY[1] + wBlend * (py - meshXY[1]);
         }
+      }
+
+      if(alongNormal){
+        var h = TWO_PI / 240;
+        var p0 = outlineAt(shapeAngle - h, t), p1 = outlineAt(shapeAngle + h, t);
+        var ex = p1[0] - p0[0], ey = p1[1] - p0[1];
+        var el = Math.hypot(ex, ey) || 1;
+        var nx = ey / el, ny = -ex / el;        // outward for a CCW ring
+        var disp = r - rPre;
+        px += disp * (nx * Math.cos(twist) - ny * Math.sin(twist));
+        py += disp * (nx * Math.sin(twist) + ny * Math.cos(twist));
       }
 
       // Asymmetry (mirrors Python paths.py): ovality squashes the section
@@ -1507,7 +1765,26 @@
       // from there, exactly like the reference emission. Drawing the wall
       // from z=0 was wrong even with no base: it always sits base_z too low.
       var z = wallOff + t * height;
-      if(zWaves > 0){
+      if(rings){
+        z = wallOff + (Math.min(turnF, rings - 1) +
+                       (spec.mesh_texture_active ? 0.5 : 0)) * layerHeight;
+      }
+      if(noms) noms[i] = z;
+      if(hyb){
+        amps[i] = 0;
+        if(zWaves > 0 && inWall){
+          var wt = Math.max(0, wallTurn);
+          var m0 = Math.min(Math.floor(wt + 1e-9), hyb.nUp - 1);
+          var m1 = Math.min(m0 + 1, hyb.nUp - 1);
+          var waveAt = function(m){
+            var tm = hyb.s + m * layerHeight / height;
+            return hybAmps[m] * Math.sin(zWaves * (shapeAngle + twistAt(tm)) +
+                                         zTwist * TWO_PI * tm);
+          };
+          var w0 = waveAt(m0);
+          z += w0 + (m1 > m0 ? Math.max(0, wt - m0) * (waveAt(m1) - w0) : 0);
+        }
+      } else if(zWaves > 0){
         var phase = zTwist * TWO_PI * t;
         // Amplitude from the user's amp curve.
         var amp = ampFn(t);
@@ -1521,10 +1798,11 @@
           else if(amp < prevAmp - d) amp = prevAmp - d;
         }
         amps[i] = amp;
-        z += amp * Math.sin(zWaves * theta + phase);
+        z += amp * Math.sin(zWaves * ringAngle + phase);
       } else {
         amps[i] = 0;
       }
+      zs[i] = z;
 
       // Convert to Three.js world space:
       // world X = printer X (centred), world Y = printer Z (up),
@@ -1562,7 +1840,9 @@
     // above -- Point Smooth needs neighbor lookups across turns that aren't
     // known yet mid-loop).
     if(wantPointEdit){
-      applyPointEditsPreview(design, allPos, totalSteps + 1, pointsPerTurn);
+      applyPointEditsPreview(design, allPos, totalSteps + 1, pointsPerTurn,
+        { closedRings: !!spec.mesh_texture_active, ffdCage: spec.ffd_cage });
+      for(var pi = 0; pi <= totalSteps; pi++) zs[pi] = allPos[pi*3+1];
       // Point Edit only ever touches the WALL polyline (`allPos` holds wall
       // samples alone) -- overwrite just the wall region of `out`, leaving
       // the base disk segments already written at the front untouched.
@@ -1573,6 +1853,22 @@
         out[oi++] = allPos[b3];   out[oi++] = allPos[b3+1]; out[oi++] = allPos[b3+2];
       }
     }
+
+    // The floor comes AFTER every modulation, point edits included.
+    var floor = applyDraftFloor(zs, {
+      ppt: pointsPerTurn, lh: layerHeight, noms: noms,
+      surface: hyb ? hyb.seam : wallOff,
+      start: hyb ? (hyb.nb - 1) * pointsPerTurn : 0,
+      // edited positions have been through 32-bit floats
+      tol: wantPointEdit ? 1e-4 : 1e-9
+    });
+    floor.raised.forEach(function(k){
+      if(k > 0) out[baseFloatCount + (k-1)*6 + 4] = zs[k];
+      if(k < totalSteps) out[baseFloatCount + k*6 + 1] = zs[k];
+      if(allPos) allPos[k*3+1] = zs[k];
+    });
+    window.__previewFloored = floor.raised.length;
+    window.__previewBelowBed = floor.belowBed;
 
     // Loop-site dots, in the same world-space mapping as `out` above, for
     // viewer.js to render as points on the draft preview.
@@ -1610,6 +1906,7 @@
   // tracks the selected printer instead of inferring it from sampled geometry.
   window.__previewAmpMax = function(){ return AMP_MAX; };
   window.cageScale = cageScale;
+  window.wallMinFactor = wallMinFactor;
   // Point Edit Modifiers -- designer.js reuses buildFFDCageFromGrid() to
   // build the same cage shape it sends to /api/generate.
   window.pointEditActive = pointEditActive;

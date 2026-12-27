@@ -20,10 +20,64 @@ import math
 
 from .gcode import GcodeWriter
 from .orca_gcode_parser import OrcaMove
+from .printer_validate import _command_text
 from .profile import PrinterProfile
 
 _EPS_XYZ = 1e-4   # mm -- "did XY/Z actually change" tolerance
 _EPS_E = 1e-4     # mm -- "is this E delta actually zero" tolerance
+# Height above the base's first layer used for the one travel made before Orca
+# has stated a Z. Same value as the generators' own travel_z_clearance default.
+_SAFE_LIFT_CLEARANCE_MM = 5.0
+
+
+def _start_gcode_z(text: str) -> float | None:
+    """Z where the already-emitted start G-code left the nozzle, or None when
+    that cannot be known (no Z stated, or only a homing/macro call)."""
+    z: float | None = None
+    relative = False
+    for line in _command_text(text).splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        cmd = tokens[0].upper()
+        if cmd == "G90":
+            relative = False
+        elif cmd == "G91":
+            relative = True
+        elif cmd == "G28":
+            z = None
+        elif cmd in ("G0", "G1", "G92"):
+            for tok in tokens[1:]:
+                if tok[:1].upper() != "Z":
+                    continue
+                try:
+                    v = float(tok[1:])
+                except ValueError:
+                    z = None
+                    continue
+                if not relative or cmd == "G92":
+                    z = v
+                elif z is not None:
+                    z += v
+    return z if z is not None and math.isfinite(z) else None
+
+
+def _safe_travel_z(writer: GcodeWriter, moves: list[OrcaMove],
+                   profile: PrinterProfile) -> float:
+    """Height for the first travel: clear of the first layer (and of any hop
+    before it), never under the start G-code's own height, never over z_max."""
+    top: float | None = None
+    for m in moves:
+        if m.z is None:
+            continue
+        top = m.z if top is None else max(top, m.z)
+        if m.e_delta is not None and m.e_delta > 0:
+            break
+    if top is None:
+        raise ValueError(
+            "OrcaSlicer output never states a Z height; refusing to replay it")
+    safe = max(top + _SAFE_LIFT_CLEARANCE_MM, _start_gcode_z(writer.text()) or 0.0)
+    return min(safe, profile.z_max)
 
 
 def replay_moves_onto_writer(
@@ -39,15 +93,34 @@ def replay_moves_onto_writer(
     unretract_count = 0
     filament_mm = 0.0
     retracted = False   # tracks the extruder's retraction state across the replay
+    lifted = False      # parked at the safe height, waiting for Orca to state a Z
 
-    for move in moves:
+    for index, move in enumerate(moves):
         wx, wy, wz = writer.position
-        same_xyz = (
-            abs(move.x - wx) < _EPS_XYZ
-            and abs(move.y - wy) < _EPS_XYZ
-            and abs(move.z - wz) < _EPS_XYZ
-        )
+        mz = wz if move.z is None else move.z
+        same_xy = abs(move.x - wx) < _EPS_XYZ and abs(move.y - wy) < _EPS_XYZ
+        same_xyz = same_xy and abs(mz - wz) < _EPS_XYZ
         e = move.e_delta
+
+        if move.z is None and not same_xy:
+            if e is not None and e >= _EPS_E:
+                raise ValueError(
+                    "extruding move with an unknown Z height; refusing to replay it")
+            if not writer.has_position:
+                safe_z = _safe_travel_z(writer, moves[index:], profile)
+                writer.safe_lift(safe_z)
+                writer.travel(move.x, move.y, safe_z)
+                travel_count += 1
+                lifted = True
+                continue
+
+        if lifted and move.z is not None:
+            lifted = False
+            if e is not None and e >= _EPS_E and not same_xy:
+                # Never extrude on the way down from the safe height.
+                writer.travel(wx, wy, mz)
+                travel_count += 1
+                wz, same_xyz = mz, False
 
         if e is not None and e <= -_EPS_E and same_xyz:
             writer.retract()
@@ -62,7 +135,7 @@ def replay_moves_onto_writer(
             continue
 
         if e is not None and e >= _EPS_E:
-            dx, dy, dz = move.x - wx, move.y - wy, move.z - wz
+            dx, dy, dz = move.x - wx, move.y - wy, mz - wz
             length_3d = math.hypot(dx, dy, dz)
             if abs(dz) < 1e-6:
                 lh_override = writer.layer_height
@@ -72,7 +145,7 @@ def replay_moves_onto_writer(
             orca_volume = e * profile.filament_area
             lw_override = orca_volume / max(length_3d * lh_override, 1e-9)
             writer.extrude_to(
-                move.x, move.y, move.z,
+                move.x, move.y, mz,
                 speed=move.feed_mm_s,
                 layer_height_override=lh_override,
                 line_width_override=lw_override,
@@ -86,7 +159,7 @@ def replay_moves_onto_writer(
             # No meaningful E on this move (or a negative delta with XY/Z
             # also changing, which Orca does not normally emit -- retracts
             # are their own zero-length move) -- an ordinary travel.
-            writer.travel(move.x, move.y, move.z)
+            writer.travel(move.x, move.y, mz)
             travel_count += 1
             continue
 

@@ -1,0 +1,1142 @@
+/* =========================================================================
+   Trident landing page -- design tokens, layout, components.
+
+   PALETTE: warm dark, built on four brand colours --
+     Alabaster Grey #D9D9D9 | Racing Red #DD0200
+     Black Cherry   #55100D | Coffee Bean #1A0706
+
+   This deliberately DIVERGES from the app's cold slate tokens (a copy is in
+   reference/app-style.css). The app stays as it is; the marketing page runs
+   warm. Everything below derives from the four brand colours -- the extra
+   values are tints and shades mixed along the Coffee Bean / Black Cherry
+   axis, not new hues invented from nowhere.
+
+   Reserved-token discipline still carries over from the app: --ok/--warn/
+   --danger appear only in the safety section (S6) as real safety states.
+   ========================================================================= */
+:root {
+  /* --- the four brand colours, untouched --- */
+  --brand-alabaster:#D9D9D9;
+  --brand-red:#DD0200;
+  --brand-cherry:#55100D;
+  --brand-coffee:#1A0706;
+
+  /* --- semantic roles ---
+     Four brand colours cannot fill six roles, so the ladder is: a lifted
+     Coffee Bean for the page, a lighter warm brown above it for cards, pure
+     Coffee Bean below it for wells, and Black Cherry reserved as an accent
+     plane rather than the default card fill -- at full strength it is a
+     strong red, and using it for every card would swamp the Racing Red that
+     has to carry the CTAs.
+
+     The PAGE is Coffee Bean lifted, not Coffee Bean itself. Pure #1A0706 is
+     darker than the cold near-black it replaced (luminance ~0.006 vs ~0.010),
+     so shipping it neat would have made the "too dark" complaint worse, not
+     better. Coffee Bean is kept exact as --bg-deep for wells that genuinely
+     want to recede: the footer, insets, the deepest layer of a frame. */
+  --bg:#331C18;              /* Coffee Bean lifted -- the page. 1.67x the
+                                luminance of the near-black it replaced. */
+  --bg-deep:#1A0706;         /* Coffee Bean, exact -- footer, wells, insets */
+  --surface:#4A2822;         /* cards and panels: a plane above the page */
+  --surface-raised:#55302A;  /* hover / nested surfaces */
+  --cherry:#55100D;          /* Black Cherry, exact -- frames, accent panels */
+  --line:#55302A;            /* hairlines on --bg */
+  --line-strong:#6E3B33;     /* hairlines that must read against --surface */
+  --ink:#D9D9D9;             /* Alabaster Grey, exact */
+  --ink-muted:#AC9793;       /* Alabaster warmed toward Coffee Bean */
+  --ink-dim:#9C8985;         /* --ink-muted stepped down one rung for the
+                                compare-row hover dim. 4.73:1 on --bg -- a
+                                visible dim from --ink-muted's 5.83:1 that
+                                still clears AA. */
+
+  /* Racing Red has TWO jobs and they need two values. As a BUTTON FILL the
+     brand red is correct (white on it clears AA at 5.14). As SMALL TEXT on a
+     dark ground it only reaches 3.49 -- fine for a 72px headline, not for a
+     12px mono label. --accent-text is Racing Red lightened to clear AA at
+     small sizes; the brand value is never used for small type. */
+  --accent:#DD0200;          /* Racing Red, exact -- fills, large marks */
+  --accent-text:#FF6E69;     /* Racing Red lightened -- small red text */
+
+  /* Racing Red is a heavy, fully-saturated red. On a dark warm ground it
+     needs a LIGHTER hover, not a darker one, or the button reads as disabled. */
+  --accent-hover:#E81512;
+  --ink-on-accent:#FFFFFF;
+
+  /* Safety trio. Red is now the brand accent, so --danger can no longer be a
+     red -- it would be indistinguishable from every CTA on the page and a
+     genuine hazard would stop reading as one. Amber and green stay, warmed to
+     sit on Coffee Bean, and danger moves to a hot orange that still screams
+     without colliding with Racing Red. */
+  --ok:#4BD6A0;
+  --warn:#FFB454;
+  --danger:#FF7A18;
+
+  /* Copied verbatim from the app's viewer/style.css so both halves resolve to
+     the same face. -apple-system and BlinkMacSystemFont resolve ONLY on Apple
+     platforms, so they select real SF Pro there and fall through everywhere
+     else; Inter follows for anyone who has it locally (no webfont is loaded --
+     no CDN); system-ui then resolves on every remaining platform. Leading with
+     "Inter" preferred a locally-installed Inter over real SF Pro on macOS. */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Inter", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-6:24px; --sp-8:32px;
+  /* Radius grammar taken verbatim from the app's viewer/style.css so the two
+     halves round the same way: sm for compact controls, md for cards and
+     frames, lg for modals (unused here), pill for the primary action.
+     --radius stays as an alias for --radius-sm because existing rules read it.
+     Nothing on this page may use a radius outside these four rungs. */
+  --radius-sm:8px;
+  --radius-md:11px;
+  --radius-lg:18px;
+  --radius-pill:9999px;
+  --radius: var(--radius-sm);
+
+  --max-w: 1120px;
+  --section-pad: clamp(64px, 9vw, 120px);
+  --ease-reveal: cubic-bezier(.22,.61,.36,1);
+
+  /* The page is dark; without this the UA paints a light scrollbar and a light
+     overscroll gutter around it. */
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin:0; padding:0; }
+html { scroll-behavior: smooth; }
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 17px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+img { max-width: 100%; display: block; }
+a { color: inherit; }
+
+/* =========================================================================
+   Focus-visible discipline
+   ========================================================================= */
+/* tabindex="-1" is excluded from the custom ring deliberately. site.js gives
+   in-page scroll targets tabindex="-1" and focuses them so keyboard users
+   continue from the new position; those are programmatic focus targets, not
+   controls, and Chrome matches :focus-visible on them -- which drew a 2px
+   ring around a whole full-bleed <section>. No border-radius here either: it
+   out-specified .btn's own 8px (and .btn-primary's pill radius), squaring
+   every focused button's corners.
+   [tabindex="-1"] still needs its OWN unconditional outline:none below --
+   excluding it from the two rules above only stops it getting styled by
+   THEM, it does not stop Chrome's UA default :focus-visible outline (a thin
+   "auto" ring, confirmed live via a real Enter-key nav to #why) from
+   rendering around the section instead. */
+a, button, .btn, [tabindex]:not([tabindex="-1"]) { outline: none; }
+[tabindex="-1"] { outline: none; }
+a:focus-visible, button:focus-visible, .btn:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible,
+input:focus-visible, canvas:focus-visible {
+  /* --accent-text, not --accent. Racing Red at full strength is 3.12:1 on
+     --bg and 2.2:1 on --surface-raised -- at or under the 3:1 floor WCAG
+     1.4.11 sets for a focus indicator. The lightened value is 5.82:1 / 4.81:1.
+     Same reasoning as the --accent-text token comment at the top of the file. */
+  outline: 2px solid var(--accent-text);
+  outline-offset: 3px;
+}
+
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -60px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  padding: 10px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent-text);
+  z-index: 999;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  transition: top .2s var(--ease-reveal);
+}
+.skip-link:focus {
+  top: 12px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px; height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0; padding: 0; margin: -1px;
+}
+
+/* =========================================================================
+   Type scale -- contrast comes from scale, not weight
+   ========================================================================= */
+/* 300/400/600/700 ladder, no 500. Display type runs at the SAME weight as body
+   copy (SPEC section 1: "type contrast comes from SCALE, not weight"); h3 is a
+   21px-class title, which is DESIGN.md's `tagline` rung at 600. */
+h1, h2, h3 { margin: 0; }
+h1, h2 { font-weight: 400; }
+h3 { font-weight: 600; }
+
+h1 {
+  font-size: clamp(52px, 10.5vw, 116px);
+  /* Tracking has to tighten as the size grows -- letter-spacing that looks
+     right at 52px looks gappy at 168px. */
+  letter-spacing: -0.045em;
+  line-height: 0.92;
+}
+
+h2 {
+  font-size: clamp(34px, 5.2vw, 72px);
+  letter-spacing: -0.032em;
+  line-height: 1.02;
+  /* Headings had NO measure, so they ran the full 1040px container while the
+     paragraph beneath them stopped at 568px. Left edges matched, but the
+     right edges were nearly 500px apart and the heading chose its own wrap
+     points -- which is what reads as "misaligned text" even though nothing is
+     technically out of line. 17ch keeps a 72px heading near the body's right
+     edge and makes the wrap deliberate. */
+  max-width: 17ch;
+}
+
+h3 {
+  font-size: clamp(19px, 2vw, 23px);
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  /* Same reasoning as h2's measure, at a smaller scale. */
+  max-width: 26ch;
+}
+
+p { margin: 0; }
+
+.body-copy, .why-copy p, .lead {
+  font-size: 17px;
+  font-weight: 400;
+  color: var(--ink-muted);
+  line-height: 1.65;
+  max-width: 62ch;
+}
+
+/* h1/h2/h3 are margin:0 globally, so a heading followed directly by copy has
+   nothing between them. At 60px with a 1.05 line-height that is not merely
+   tight -- the descenders of a two-line h2 land on top of the first line of
+   the paragraph. S5 and S6 both hit this. Space the pair explicitly. */
+h2 + .lead,
+h2 + .body-copy { margin-top: var(--sp-6); }
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--ink-muted);
+}
+
+.mono { font-family: var(--font-mono); }
+
+/* =========================================================================
+   Layout primitives
+   ========================================================================= */
+.section {
+  padding-block: var(--section-pad);
+  border-bottom: 1px solid var(--line);
+}
+.section:last-of-type { border-bottom: none; }
+
+/* The header is sticky and ~62px tall, so an un-margined anchor target scrolls
+   its own first 62px underneath it. Applies to nav links, the hero's secondary
+   CTA, and the skip link's #main target. */
+.section,
+.hero,
+#main { scroll-margin-top: 76px; }
+
+.section-inner {
+  max-width: var(--max-w);
+  margin-inline: auto;
+  padding-inline: clamp(20px, 5vw, 40px);
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-8);
+  align-items: center;
+}
+@media (min-width: 900px) {
+  .two-col { grid-template-columns: 1.1fr 0.9fr; gap: 64px; }
+}
+
+/* =========================================================================
+   Reveal-on-scroll (IntersectionObserver driven)
+   ========================================================================= */
+/* Scoped to .js (set by an inline script in <head>) so that WITHOUT JavaScript
+   nothing is hidden at all. Unscoped, a failed or blocked script leaves every
+   .reveal stuck at opacity 0 and the entire page below the hero is blank
+   forever -- the content is in the DOM, just permanently invisible. Progressive
+   enhancement: the animation is the enhancement, the content is not. */
+.js .reveal {
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity .5s var(--ease-reveal), transform .5s var(--ease-reveal);
+  will-change: opacity, transform;
+}
+.js .reveal.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+  /* Release the compositor layer once the one-shot reveal has run. ~45
+     elements each holding a promoted layer for the life of the page is real
+     memory on a phone, for an animation that fires once. */
+  will-change: auto;
+}
+
+/* Without JavaScript the S3 figure is never drawn (morph.js builds it), so hide
+   the empty box, and give the sticky header the background site.js would have
+   added on scroll, so the nav stays readable over content. */
+html:not(.js) .morph-wrap { display: none; }
+html:not(.js) .site-header { background: var(--bg); border-bottom-color: var(--line); }
+html:not(.js) .brand-mark path.mark-highlight { stroke-dashoffset: 0; }
+
+/* =========================================================================
+   Header / nav
+   ========================================================================= */
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  border-bottom: 1px solid transparent;
+  background: transparent;
+  transition: background-color .25s ease, border-color .25s ease, backdrop-filter .25s ease;
+}
+.site-header.is-scrolled {
+  /* Token-driven, not a raw hex: rgba(51,28,24,..) is --bg's own RGB triplet
+     typed out literally. color-mix keeps this tied to --bg if the palette
+     ever moves instead of silently drifting out of sync with it. */
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  border-bottom-color: var(--line);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.nav-inner {
+  max-width: var(--max-w);
+  margin-inline: auto;
+  padding: 18px clamp(20px, 5vw, 40px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  text-decoration: none;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  transition: opacity .12s ease, transform .1s ease;
+}
+/* No hover treatment exists on the mark itself, so :active is the only press
+   signal it needs -- a light compress plus a dip in opacity reads as "pressed"
+   without competing with the trace-in animation on the mark's stroke. */
+.brand:active {
+  opacity: 0.75;
+  transform: scale(0.97);
+}
+.brand-mark path.mark-base {
+  fill: none;
+  stroke: var(--ink-muted);
+  stroke-width: 9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.brand-mark.full path.mark-base {
+  stroke-width: 5;
+}
+.brand-mark path.mark-highlight {
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 9;
+}
+.brand-mark.full path.mark-highlight {
+  stroke-width: 5;
+}
+/* Class selector, NOT #brand-mark-header. An ID here is (1,0,1) and beats
+   .brand-mark.mark-traced (0,2,1), which pinned the header mark's
+   stroke-dashoffset at 242 forever -- the red highlight never drew at all and
+   the trace-in never ran. Keep both dash rules at the same specificity as
+   .mark-traced and let source order do the work. */
+.brand-mark.simple path.mark-highlight {
+  stroke-dasharray: 242;
+  stroke-dashoffset: 242;
+}
+.brand-mark.full path.mark-highlight {
+  stroke-dasharray: 158;
+  stroke-dashoffset: 158;
+}
+.brand-mark.mark-traced path.mark-highlight {
+  transition: stroke-dashoffset 1.2s cubic-bezier(.19,1,.22,1);
+  stroke-dashoffset: 0;
+}
+.brand-mark.full .mark-dot {
+  fill: var(--accent);
+}
+
+.nav-links {
+  display: none;
+  gap: var(--sp-6);
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+.nav-links a { text-decoration: none; transition: color .15s ease, transform .1s ease; }
+.nav-links a:hover { color: var(--ink); }
+/* Active repeats hover's color so a tap gets the same "engaged" cue even on
+   touch browsers that skip :hover on tap, plus a light compress for the press
+   itself -- these are flex items (blockified), so transform applies cleanly. */
+.nav-links a:active { color: var(--ink); transform: scale(0.97); }
+@media (min-width: 800px) {
+  .nav-links { display: flex; }
+}
+
+/* =========================================================================
+   Buttons
+   ========================================================================= */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+  padding: 13px 24px;
+  border-radius: var(--radius);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color .12s ease, border-color .12s ease, transform .12s ease, color .12s ease;
+}
+.btn-primary {
+  background: var(--accent);
+  color: var(--ink-on-accent);
+  border-color: var(--accent);
+  /* The pill radius is the primary-action signal. Secondary buttons stay on
+     --radius-sm so the two are distinguishable by shape alone. */
+  border-radius: var(--radius-pill);
+}
+.btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  transform: translateY(-1px);
+}
+/* Press dips past the resting baseline rather than fighting the hover lift --
+   the button settles back to its base --accent fill (one step darker than the
+   lightened hover fill) and drops 1px below neutral, reading as "pushed in". */
+.btn-primary:active {
+  background: var(--accent);
+  border-color: var(--accent);
+  transform: translateY(1px);
+}
+.btn-secondary {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--line);
+}
+.btn-secondary:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+/* Same dip-below-baseline treatment, plus a filled well (reusing the existing
+   --surface-raised token) so a borderless-background button still shows a
+   visible press on touch, not just a 2px transform. */
+.btn-secondary:active {
+  background: var(--surface-raised);
+  border-color: var(--accent);
+  transform: translateY(1px);
+}
+.btn-small { padding: 9px 16px; font-size: 13px; }
+.btn-large { padding: 17px 34px; font-size: 17px; }
+
+/* =========================================================================
+   S1 -- Hero
+   ========================================================================= */
+.hero {
+  position: relative;
+  /* 100vh is the toolbar-retracted height on mobile Safari/Chrome, so the hero
+     overflows the visible area whenever the toolbar is showing. svh is the
+     small (toolbar-visible) viewport; the vh line stays as the fallback for
+     browsers without svh. */
+  min-height: 100vh;
+  min-height: 100svh;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Class selector, not #hero-canvas -- ids are JS hooks only on this page,
+   classes carry appearance. hero.js keeps using the id to find the element. */
+.hero-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+.hero-canvas.is-grabbing { cursor: grabbing; }
+
+.hero-inner {
+  position: relative;
+  z-index: 2;
+  max-width: var(--max-w);
+  margin-inline: auto;
+  /* Top padding clears the fixed nav; both figures shrink on short viewports so
+     the CTAs stay above the fold. Measured: on a 695px-tall laptop the original
+     120/80 pushed the primary CTA to y=757, i.e. off screen entirely. */
+  padding: clamp(84px, 13vh, 120px) clamp(20px, 5vw, 40px) clamp(28px, 6vh, 72px);
+  width: 100%;
+  pointer-events: none;
+}
+.hero-inner > * { pointer-events: auto; }
+
+/* Short viewports: a 768px-tall laptop leaves roughly 620px of viewport once
+   browser chrome is taken out, and at that height the headline plus a
+   four-line subhead pushes the CTAs onto the fold line. Tighten the gaps and
+   the type rather than letting the buttons fall off. Verified at 639px. */
+@media (max-height: 720px) and (min-width: 900px) {
+  /* Stop centring. .hero is min-height:100vh with align-items:center, so when
+     the content nearly fills the viewport the leftover space is split top and
+     bottom -- and the bottom half pushes the CTAs under the fold. Top-aligning
+     hands that space back to the content. This is what actually fixed it; the
+     type-size tweaks below only buy a few px each. */
+  .hero { align-items: flex-start; }
+  .hero h1 { font-size: clamp(52px, min(10.5vw, 12.4vh), 116px); margin-bottom: var(--sp-4); }
+  .hero-sub { max-width: 52ch; margin-bottom: var(--sp-6); }
+  .hero-inner { padding-top: clamp(76px, 11vh, 96px); padding-bottom: var(--sp-6); }
+}
+
+.pill {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+  border: 1px solid var(--accent-text);
+  border-radius: var(--radius-pill);
+  padding: 6px 14px;
+  /* rgba(221,2,0,..) was --accent's RGB typed out literally -- color-mix ties
+     the wash to the token instead of a hardcoded copy of its value. */
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  margin-bottom: var(--sp-6);
+}
+
+.hero h1 {
+  /* Height-aware on top of the global width-based clamp: on a short-but-wide
+     viewport a pure vw clamp shoves the CTAs below the fold, so 14.5vh caps
+     each line against the viewport instead.
+     The 116px ceiling is a MEASURE constraint, not a taste one, and it is the
+     figure SPEC.md section 1 asks for. The text column is --max-w (1120) minus
+     padding = 1040px, and "Non-planar printing," only fits that column at or
+     below ~116px. Above it the headline wraps to four lines at 1440x900 and to
+     SIX at 1920x1080, where the h1 alone measured 864px tall and its last line
+     fell off the fold. The max-width:19ch below never binds at these sizes --
+     19ch at 116px is ~1250px, wider than the column -- so the ceiling is the
+     only lever that controls line count. */
+  font-size: clamp(52px, min(10.5vw, 14.5vh), 116px);
+  max-width: 19ch;
+  margin-bottom: var(--sp-6);
+  text-shadow: 0 2px 40px color-mix(in srgb, var(--bg-deep) 72%, transparent);
+}
+
+.hero-sub {
+  font-size: 18px;
+  color: var(--ink-muted);
+  max-width: 58ch;
+  line-height: 1.65;
+  margin-bottom: var(--sp-8);
+}
+
+.hero-ctas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-4);
+  margin-bottom: var(--sp-8);
+}
+
+/* Narrow viewports. The short-viewport block above is gated to min-width:900px,
+   so on a phone nothing tightened the hero at all: measured at 360x740 the
+   headline ran to SIX lines and the primary CTA's bottom edge sat at y=896 in a
+   740px viewport -- both buttons and all three stat chips entirely below the
+   fold on every common phone (360x740, 390x844). Same remedy as the desktop
+   case: shrink the type and close the gaps rather than let the CTAs fall off.
+   639px matches hero.js's own mobileMQ breakpoint.
+   MUST come after the unconditional .pill/.hero h1/.hero-sub/.hero-ctas rules
+   above -- same selector, same specificity, so source order decides the tie
+   and a media block placed earlier loses even while it's actively matching. */
+@media (max-width: 639px) {
+  .hero-inner {
+    padding-top: clamp(76px, 11vh, 92px);
+    padding-bottom: var(--sp-6);
+  }
+  .pill { margin-bottom: var(--sp-4); }
+  .hero h1 {
+    font-size: clamp(40px, 11vw, 52px);
+    margin-bottom: var(--sp-4);
+  }
+  .hero-sub { font-size: 16px; margin-bottom: var(--sp-6); }
+  .hero-ctas { margin-bottom: var(--sp-6); }
+}
+
+/* Phones: open a band above the pill for the hero drawing (hero.js fits it
+   there). It only takes height the screen can spare, so the primary button
+   stays above the fold. Without JavaScript there is no drawing and no band. */
+@media (max-width: 639px) {
+  .js .hero-inner { padding-top: clamp(81px, 100vh - 580px, 190px); }
+  .js .hero-inner { padding-top: clamp(81px, 100svh - 580px, 190px); }
+}
+
+.stat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 0; padding: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  color: var(--ink-muted);
+}
+.stat-chips li {
+  padding: 0 var(--sp-4);
+  border-left: 1px solid var(--line);
+}
+.stat-chips li:first-child { padding-left: 0; border-left: none; }
+
+.scroll-hint {
+  position: absolute;
+  bottom: 32px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  width: 20px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  transition: opacity .6s ease;
+}
+.scroll-hint span {
+  display: block;
+  width: 3px;
+  height: 6px;
+  background: var(--ink-muted);
+  border-radius: var(--radius-pill);
+  margin: 6px auto 0;
+  animation: scroll-hint-dot 1.8s ease-in-out infinite;
+}
+.scroll-hint.is-hidden { opacity: 0; }
+@keyframes scroll-hint-dot {
+  0%, 100% { transform: translateY(0); opacity: 1; }
+  50% { transform: translateY(8px); opacity: 0.3; }
+}
+
+/* =========================================================================
+   S1b -- Proof strip: real printed output, before the reading starts
+   ========================================================================= */
+/* Lighter padding than a full content section -- this is a visual beat
+   between the hero and the first wall of text, not content in its own right. */
+.proof { padding-block: clamp(40px, 6vw, 72px); }
+.proof-shots {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-4);
+  margin-top: var(--sp-6);
+}
+@media (min-width: 760px) {
+  .proof-shots { grid-template-columns: 1fr 1fr; }
+}
+
+/* =========================================================================
+   S2 -- Why this exists
+   ========================================================================= */
+.why-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  margin: var(--sp-6) 0 var(--sp-8);
+}
+
+.compare-table {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-top: 1px solid var(--line);
+}
+.compare-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  border-bottom: 1px solid var(--line);
+}
+.compare-row.compare-head .compare-cell {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--ink-muted);
+  padding-block: var(--sp-3);
+}
+.compare-cell {
+  padding: 18px var(--sp-4);
+  font-size: 15px;
+  line-height: 1.5;
+  transition: color .15s ease, background-color .15s ease;
+}
+.compare-cell.col-usual { color: var(--ink-muted); border-right: 1px solid var(--line); }
+.compare-cell.col-trident { color: var(--ink); }
+.compare-row:not(.compare-head):hover .col-usual { color: var(--ink-dim); }
+.compare-row:not(.compare-head):hover .col-trident { color: var(--ink); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+
+/* =========================================================================
+   S2b -- Four steps
+   ========================================================================= */
+.steps-row {
+  list-style: none;
+  margin: var(--sp-8) 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-8);
+  position: relative;
+}
+@media (min-width: 760px) {
+  .steps-row {
+    grid-template-columns: repeat(4, 1fr);
+    gap: var(--sp-6);
+  }
+  .steps-row::before {
+    content: "";
+    position: absolute;
+    top: 10px;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: var(--line);
+    z-index: 0;
+  }
+}
+.step {
+  position: relative;
+  z-index: 1;
+}
+.step .eyebrow {
+  color: var(--accent-text);
+  margin-bottom: var(--sp-3);
+  /* inline-block, not block: the --bg fill has to be exactly as wide as the
+     label so it punches a gap in .steps-row::before at the right place. A
+     duplicate `display: block` used to sit above this and did nothing. */
+  display: inline-block;
+  background: var(--bg);
+  padding-right: var(--sp-3);
+}
+.step h3 { margin-bottom: var(--sp-2); }
+.step p {
+  color: var(--ink-muted);
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+/* =========================================================================
+   S3 -- Explainer + morph figure
+   ========================================================================= */
+.explainer-copy p { margin-top: var(--sp-4); }
+.explainer-copy h2 { margin-bottom: var(--sp-4); }
+
+.morph-wrap {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: var(--sp-6);
+}
+/* Class selector, not #morph-figure -- same id-vs-class rule as .hero-canvas
+   above. morph.js keeps using the id to find the element. */
+.morph-figure {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.morph-labels {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  color: var(--ink-muted);
+  margin-top: var(--sp-4);
+}
+.morph-labels .label-a { color: var(--ink); transition: opacity .3s ease, color .3s ease; }
+.morph-labels .label-b { color: var(--accent-text); transition: opacity .3s ease, color .3s ease; }
+
+.shot-row { margin-top: 64px; }
+
+/* =========================================================================
+   Screenshot / browser-chrome frame (CSS-drawn, no chrome image)
+   ========================================================================= */
+.shot-frame {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--surface);
+}
+.chrome-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 10px 14px;
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--line-strong);
+}
+.chrome-bar .dot {
+  width: 9px; height: 9px;
+  border-radius: 50%;
+  /* --line is byte-identical to --surface-raised (#55302A), so a --line fill
+     on a --surface-raised bar is invisible. --surface is a step darker, so the
+     dot reads as a well; --line-strong is the token that exists precisely to
+     be a hairline that survives on a raised plane. The old #3d434a was a cold
+     slate hex left over from the pre-warm palette. */
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+}
+.chrome-bar .title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  /* --ink-muted measures 4.17:1 on --surface-raised, which fails AA at 11px.
+     --ink is the only existing token that clears it on this plane (8.2:1), and
+     a window title bar reading in full ink is correct anyway. */
+  color: var(--ink);
+  margin-left: var(--sp-2);
+  letter-spacing: 0.02em;
+}
+.shot-frame img {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1568 / 652;
+  object-fit: cover;
+  background: var(--bg);
+}
+.shot-frame figcaption {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--line);
+}
+
+/* SPEC section 5 wants the designer capture to read wider than the feature
+   grid above it. The class was on the markup with no rule, so it rendered at
+   plain column width. True 100vw full-bleed is deliberately NOT used: 100vw
+   counts the scrollbar and produces a horizontal scroll on Windows, and the
+   element is also a .reveal, so the usual left:50%/translateX(-50%) breakout
+   would collide with the reveal's own transform. Negative margins bounded by
+   the container's own gutter get the emphasis with no overflow risk. */
+@media (min-width: 1240px) {
+  .shot-wide { margin-inline: -80px; }
+}
+
+.shot-placeholder {
+  aspect-ratio: 1568 / 652;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-muted);
+  background: repeating-linear-gradient(135deg, var(--surface), var(--surface) 10px, var(--surface-raised) 10px, var(--surface-raised) 20px);
+}
+
+/* =========================================================================
+   S4 -- Feature grid
+   ========================================================================= */
+.feature-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-4);
+  margin: var(--sp-8) 0 64px;
+}
+@media (min-width: 700px) {
+  .feature-grid { grid-template-columns: repeat(2, 1fr); }
+}
+@media (min-width: 1000px) {
+  .feature-grid { grid-template-columns: repeat(3, 1fr); }
+}
+
+.feature-card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--sp-6);
+  transition: transform .2s var(--ease-reveal), border-color .2s var(--ease-reveal);
+}
+.feature-card:hover {
+  transform: translateY(-4px);
+  border-color: var(--accent);
+}
+.feature-card h3 { margin-bottom: var(--sp-2); }
+.feature-card:has(.card-num) h3 { padding-right: 48px; }
+.feature-card p {
+  color: var(--ink-muted);
+  font-size: 15px;
+  line-height: 1.55;
+  margin-bottom: var(--sp-4);
+}
+.feature-card .mono {
+  display: block;
+  font-size: 12px;
+  color: var(--accent-text);
+  letter-spacing: 0.02em;
+  word-break: break-word;
+}
+.card-num {
+  position: absolute;
+  top: var(--sp-6);
+  right: var(--sp-6);
+  font-family: var(--font-mono);
+  font-size: 40px;
+  font-weight: 400;
+  /* Was --ink-muted, which on the warm surface read as a smudge rather than a
+     figure -- present enough to look like a rendering fault, not enough to be
+     legible. Red at partial opacity makes it deliberate. */
+  color: var(--accent-text);
+  /* 0.62 composited to 2.77:1 on --surface, under even the 3:1 large-text
+     floor. 0.85 lands at 3.96:1 and still reads quieter than a CTA, which is
+     what the partial opacity was for. */
+  opacity: 0.85;
+  line-height: 1;
+  min-width: 1.2ch;
+  text-align: right;
+}
+
+/* =========================================================================
+   S5 -- Commercial
+   ========================================================================= */
+.commercial-list {
+  list-style: none;
+  margin: var(--sp-8) 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-8);
+}
+.commercial-item {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-4);
+  padding-bottom: var(--sp-8);
+  border-bottom: 1px solid var(--line);
+}
+.commercial-item:last-child { border-bottom: none; padding-bottom: 0; }
+@media (min-width: 760px) {
+  .commercial-item {
+    grid-template-columns: minmax(0,1fr) minmax(0,1fr);
+    align-items: center;
+  }
+  .commercial-item.has-shot.flip .commercial-text { order: 2; }
+  .commercial-item.has-shot.flip .commercial-shot { order: 1; }
+}
+.commercial-text h3 { margin-bottom: var(--sp-2); }
+.commercial-text p { color: var(--ink-muted); font-size: 16px; line-height: 1.6; }
+
+.honesty {
+  color: var(--ink-muted);
+  font-size: 14px;
+  line-height: 1.6;
+  margin-top: var(--sp-6);
+  max-width: 68ch;
+}
+
+/* =========================================================================
+   S6 -- Safety
+   ========================================================================= */
+.safety-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-8);
+  margin: var(--sp-8) 0;
+  align-items: start;
+}
+@media (min-width: 900px) {
+  .safety-grid { grid-template-columns: 1fr 1fr; }
+}
+
+.safety-points {
+  list-style: none;
+  margin: 0; padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+}
+.safety-points li {
+  display: flex;
+  gap: var(--sp-3);
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.safety-points .ok-glyph {
+  flex: none;
+  width: 20px; height: 20px;
+  color: var(--ok);
+  margin-top: 2px;
+}
+
+.safety-callout {
+  margin-top: var(--sp-8);
+  border: 1px solid var(--warn);
+  /* rgba(255,180,84,..) was --warn's RGB typed out literally -- color-mix
+     ties the wash to the token instead of a hardcoded copy of its value. */
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  border-radius: var(--radius-md);
+  padding: var(--sp-6);
+  color: var(--ink);
+  font-size: 15px;
+  line-height: 1.6;
+}
+.safety-callout strong { color: var(--warn); }
+
+/* =========================================================================
+   S7 -- Status
+   ========================================================================= */
+.status-columns {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--sp-8);
+  margin: var(--sp-8) 0;
+}
+@media (min-width: 760px) {
+  .status-columns { grid-template-columns: 1fr 1fr; }
+}
+.status-col h3 {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--ink-muted);
+  margin-bottom: var(--sp-4);
+}
+.status-col ul {
+  list-style: none;
+  margin: 0; padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.status-col li {
+  display: flex;
+  gap: var(--sp-3);
+  font-size: 15px;
+  line-height: 1.5;
+}
+/* --accent, deliberately NOT --ok. "This feature is finished" is a build-status
+   claim, not a safety state, and --ok/--warn/--danger are reserved for the
+   latter. The safety section is the only place on this page entitled to them. */
+.status-working .marker { color: var(--accent-text); flex: none; }
+.status-next li { color: var(--ink-muted); }
+.status-next .marker { flex: none; color: var(--ink-muted); }
+
+.status-note {
+  color: var(--ink-muted);
+  font-size: 15px;
+  border-top: 1px solid var(--line);
+  padding-top: var(--sp-6);
+}
+
+/* =========================================================================
+   S8 -- Close
+   ========================================================================= */
+.cta-close {
+  text-align: center;
+}
+.cta-close .section-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+}
+.cta-close p {
+  color: var(--ink-muted);
+  font-size: 15px;
+}
+
+/* =========================================================================
+   Footer
+   ========================================================================= */
+.site-footer {
+  /* --bg-deep exists for exactly this (see the token comment at the top of
+     the file) and had no consumer. It also supplies the missing boundary:
+     .section:last-of-type drops the rule above the footer, so without a
+     surface change the footer is indistinguishable from the CTA section.
+     The colour change is the divider -- no extra hairline needed. */
+  background: var(--bg-deep);
+  padding: 40px clamp(20px, 5vw, 40px);
+}
+.footer-inner {
+  max-width: var(--max-w);
+  margin-inline: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+.footer-inner .brand-mark { flex: none; }
+.footer-name { color: var(--ink); }
+.footer-links {
+  margin-left: auto;
+  display: flex;
+  gap: var(--sp-4);
+}
+.footer-links a { text-decoration: none; transition: color .15s ease, transform .1s ease; }
+.footer-links a:hover { color: var(--ink); text-decoration: underline; }
+/* Same rationale as .nav-links a:active -- repeat the hover cue so a tap reads
+   as engaged even without :hover, plus a light compress for the press. */
+.footer-links a:active { color: var(--ink); text-decoration: underline; transform: scale(0.97); }
+
+/* =========================================================================
+   Count-up numerals
+   ========================================================================= */
+.count-up {
+  font-variant-numeric: tabular-nums;
+}
+
+/* =========================================================================
+   Reduced motion -- freeze or disable every animation, canvas included.
+   JS also checks matchMedia('(prefers-reduced-motion: reduce)') directly
+   for the hero canvas loop and morph scroll-scrub.
+   ========================================================================= */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* Specificity must MATCH .js .reveal (0,2,0), not .reveal (0,1,0) -- a media
+     query contributes nothing to specificity, so the plain selector would lose
+     the cascade and leave reduced-motion users staring at a blank page. */
+  .js .reveal,
+  .reveal {
+    opacity: 1;
+    transform: none;
+  }
+}

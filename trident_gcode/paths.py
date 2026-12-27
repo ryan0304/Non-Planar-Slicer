@@ -388,6 +388,79 @@ class PathPoint:
     # it into the feedrate they already selected; None means "leave the speed
     # alone", which is what keeps the default output byte-identical.
     speed_scale: float | None = None
+    # Centre of this point's cross-section (the spine offset). Wall tilt is
+    # measured from here, not from the world origin.
+    ox: float = 0.0
+    oy: float = 0.0
+
+
+def recompute_gap_tilt(pts: list[PathPoint], ppt: int) -> None:
+    """Set each point's gap (true vertical distance to the point one turn
+    below) and wall tilt from the FINAL geometry. None on the first turn."""
+    for i, p in enumerate(pts):
+        if i >= ppt:
+            prev = pts[i - ppt]
+            p.gap = p.z - prev.z
+            # Radial change relative to the (possibly moving) cross-section
+            # centre, each point from its own.
+            dr = (math.hypot(p.x - p.ox, p.y - p.oy)
+                  - math.hypot(prev.x - prev.ox, prev.y - prev.oy))
+            vgap = max(p.gap, 0.01)
+            p.tilt = math.atan2(dr, vgap)
+        else:
+            p.gap = None
+            p.tilt = None
+
+
+# ---------------------------------------------------------------- Z floor
+# Float noise allowance: a gap that is exactly the minimum must not be
+# "corrected", or unaffected designs would change in the last bit.
+_FLOOR_TOL = 1e-9
+
+
+def floor_z(z: float, below_z: float | None, layer_height: float,
+            surface_z: float = 0.0, nominal_gap: float | None = None,
+            bed_z: float | None = None) -> float:
+    """The one rule that keeps a spiral wall out of plastic already printed.
+
+    ``below_z`` is the FINAL (already floored) Z of the point one turn below,
+    or None on the first turn, where ``surface_z`` (base top, or the
+    first-layer height above the bed) is the floor. Otherwise the floor is
+    ``below_z + (1 - _MAX_AMP_STEP) * layer_height``. ``nominal_gap`` is the
+    unmodulated pitch at this point, for walls whose own design closes up
+    (the flat lead-out turn of a contour stack): the floor never asks for more
+    than that, but never goes below the turn underneath either.
+
+    Only ever raises Z. XY is never touched. A point requested below the bed
+    plate itself (``bed_z``) is returned as is: GcodeWriter refuses the whole
+    design, and the floor must not turn that refusal into an accepted print.
+    """
+    if bed_z is not None and z < bed_z - 1e-6:
+        return z
+    if below_z is None:
+        limit = surface_z
+    else:
+        gap = (1.0 - _MAX_AMP_STEP) * layer_height
+        if nominal_gap is not None:
+            gap = min(gap, max(nominal_gap, 0.0))
+        limit = below_z + gap
+    return limit if z < limit - _FLOOR_TOL else z
+
+
+def apply_z_floor(pts: list[PathPoint], ppt: int, layer_height: float,
+                  bed_z: float | None = None) -> int:
+    """Apply floor_z() to a wall polyline whose z is relative to the surface it
+    starts on, then recompute gap/tilt. Returns the number of raised points."""
+    raised = 0
+    for i, p in enumerate(pts):
+        z = floor_z(p.z, pts[i - ppt].z if i >= ppt else None, layer_height,
+                    bed_z=bed_z)
+        if z != p.z:
+            p.z = z
+            raised += 1
+    if raised:
+        recompute_gap_tilt(pts, ppt)
+    return raised
 
 
 def spiral_path(
@@ -407,7 +480,6 @@ def spiral_path(
 
     pts: list[PathPoint] = []
     _amps: list[float] = []          # rate-limited wave amplitude per point
-    _offs: list[tuple[float, float]] = []   # spine (dx, dy) per point, for tilt
     for i in range(total_steps + 1):
         s = i / total_steps              # 0..1 over the whole print
         t = s                            # height fraction
@@ -515,13 +587,11 @@ def spiral_path(
                        if spec.radius_speed_comp else None)
 
         # Spine offset: translate the whole cross-section centre in XY.
+        ox = oy = 0.0
         if spec.spine_offset is not None:
-            dx, dy = spec.spine_offset(t)
-            x += dx
-            y += dy
-            _offs.append((dx, dy))
-        else:
-            _offs.append((0.0, 0.0))
+            ox, oy = spec.spine_offset(t)
+            x += ox
+            y += oy
 
         z = t * spec.height
         if spec.z_amp != 0.0:
@@ -553,28 +623,12 @@ def spiral_path(
         else:
             _amps.append(0.0)
 
-        pts.append(PathPoint(x, y, z, speed_scale=speed_scale))
+        pts.append(PathPoint(x, y, z, speed_scale=speed_scale, ox=ox, oy=oy))
 
     # Compute the true local layer height per point: the vertical gap to the
     # point exactly one turn below. Analytically exact for this spiral (the
     # index offset is constant), and correct even under z twist/waves/ramp.
-    ppt = spec.points_per_turn
-    for i, p in enumerate(pts):
-        if i >= ppt:
-            prev = pts[i - ppt]
-            p.gap = p.z - prev.z
-            # Radial change relative to the (possibly moving) cross-section
-            # centre: with a spine offset the wall radius is measured from the
-            # offset centre at each point's own t, not from the world origin.
-            ox_i, oy_i = _offs[i]
-            ox_p, oy_p = _offs[i - ppt]
-            dr = (math.hypot(p.x - ox_i, p.y - oy_i)
-                  - math.hypot(prev.x - ox_p, prev.y - oy_p))
-            vgap = max(p.gap, 0.01)
-            p.tilt = math.atan2(dr, vgap)
-        else:
-            p.gap = None
-            p.tilt = None
+    recompute_gap_tilt(pts, spec.points_per_turn)
     return pts
 
 

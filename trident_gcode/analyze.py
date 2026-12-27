@@ -8,8 +8,10 @@ standard G-code and produces a pass/fail report for the Trident.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
+from .gcode_command import canonical_command
 from .profile import PrinterProfile, TRIDENT
 
 
@@ -28,6 +30,14 @@ SUPPORT_XY_MM = 1.0     # max XY distance to count as supporting
 SUPPORT_Z_LO_MM = 0.2   # a supporting pass must be at least this far below
 SUPPORT_Z_HI_MM = 2.0   # ...and at most this far below
 
+# --- Tokenising -------------------------------------------------------------
+# The command itself is read by gcode_command.canonical_command (G01, unspaced
+# words, N numbers, "M082"); these read the arguments, spaced or not.
+_WORD = re.compile(r"([A-Z])\s*([-+]?(?:NAN|INF(?:INITY)?|\d+\.?\d*|\.\d+))")
+_PARAM = re.compile(r"\b([A-Z_]+)\s*=\s*([^\s]+)")
+_NOZZLE_PARAMS = ("EXTRUDER", "EXTRUDER_TEMP", "HOTEND", "HOTEND_TEMP", "NOZZLE_TEMP")
+_BED_PARAMS = ("BED", "BED_TEMP")
+
 
 @dataclass
 class GcodeAnalysis:
@@ -44,6 +54,15 @@ class GcodeAnalysis:
     nonpositive_feedrate_moves: int = 0  # G0/G1 moves commanded with F <= 0 (firmware cannot run these)
     probe_hits: int = 0              # moves where printed material invades the probe keep-out
     probe_worst_mm: float = 0.0      # deepest keep-out violation (mm above the clearance)
+    nonfinite_values: int = 0        # NaN/Infinity words
+    below_bed_moves: int = 0         # moves commanded to a Z under the bed
+    lowest_z: float = 0.0
+    max_nozzle_temp_cmd: float = 0.0
+    max_bed_temp_cmd: float = 0.0
+    inch_mode: bool = False          # G20 seen: every number here is wrong
+    arc_moves: int = 0               # G2/G3, which are not checked
+    wide_moves: int = 0              # extrusion cross-section over the limit
+    max_cross_section: float = 0.0   # mm^2, worst of those
     blob_count: int = 0              # E-only extrusion moves (heuristic blob detection)
     dwell_time_s: float = 0.0       # total G4 dwell time
     min_fan_speed: float | None = None   # 0..1, over extruding moves only; None = no M106 seen
@@ -64,7 +83,7 @@ class GcodeAnalysis:
 
 
 def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
-                  filament_diameter: float = 1.75,
+                  filament_diameter: float | None = None,
                   _instrument: dict | None = None,
                   _progress: dict | None = None) -> GcodeAnalysis:
     """_instrument is test-only instrumentation (see tools/test_printer_import.py
@@ -81,7 +100,16 @@ def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
     processed so far into _progress["analyzed"]. It is never read and never
     branches on, so passing None (the default) is a complete no-op -- same
     behaviour and same cost as before this parameter existed."""
+    if filament_diameter is None:
+        filament_diameter = profile.filament_diameter
     fil_area = math.pi * (filament_diameter / 2) ** 2
+    # Klipper refuses a move whose cross-section exceeds
+    # max_extrude_cross_section (default 4 * nozzle^2). The user's printer.cfg
+    # may say otherwise, so this is only ever a warning.
+    xs_limit = None
+    if profile.firmware == "klipper":
+        xs_limit = (profile.max_extrude_cross_section
+                    or 4.0 * profile.nozzle_diameter ** 2)
     a = GcodeAnalysis()
     x = y = z = e = 0.0
     curF = 0.0
@@ -100,6 +128,7 @@ def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
                              # print actually ramps between once the fan is live
     rel_e = False           # M82 absolute / M83 relative
     abs_xyz = True          # G90/G91
+    z_known = False          # an absolute Z has been commanded
     have = False
     # An axis counts toward the footprint only after it has been explicitly
     # commanded at least once (see the bounds update below).
@@ -172,60 +201,97 @@ def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
                 line_no += 1
                 if line_no % _PROGRESS_EVERY == 0:
                     _progress["analyzed"] = line_no
-            line = raw.strip()
-            if not line or line[0] in (";", "("):
+            head, args = canonical_command(raw)
+            if not head:
                 continue
-            up = line.upper()
-            head = up.split(None, 1)[0]
+            if not (head[0] in "GMT" and head[1:2].isdigit()):
+                # A macro or extended command: only heater parameters matter.
+                for name, val in _PARAM.findall(args):
+                    if name == "TARGET" and head == "SET_HEATER_TEMPERATURE":
+                        name = "BED" if "BED" in args.split("TARGET")[0] else "EXTRUDER"
+                    if name not in _NOZZLE_PARAMS and name not in _BED_PARAMS:
+                        continue
+                    try:
+                        t = float(val)
+                    except ValueError:
+                        continue
+                    if not math.isfinite(t):
+                        a.nonfinite_values += 1
+                    elif name in _BED_PARAMS:
+                        a.max_bed_temp_cmd = max(a.max_bed_temp_cmd, t)
+                    else:
+                        a.max_nozzle_temp_cmd = max(a.max_nozzle_temp_cmd, t)
+                continue
+            words = []
+            for c, text in _WORD.findall(args):
+                v = float(text)
+                if math.isfinite(v):
+                    words.append((c, v))
+                else:
+                    a.nonfinite_values += 1
             if head == "M83": rel_e = True; continue
             if head == "M82": rel_e = False; continue
             if head == "G91": abs_xyz = False; continue
             if head == "G90": abs_xyz = True; continue
+            if head == "G20": a.inch_mode = True; continue
             if head == "G92":                       # reset axis counters (usually E0)
-                for tok in up.split()[1:]:
-                    if tok[:1] == "E":
-                        try: e = float(tok[1:])
-                        except ValueError: pass
+                for c, v in words:
+                    if c == "E":
+                        e = v
                 continue
             if head == "G4":
                 # Dwell: G4 P<ms> or G4 S<seconds>
                 dwell_s = 0.0
-                for tok in up.split()[1:]:
-                    try:
-                        v = float(tok[1:])
-                    except ValueError:
-                        continue
-                    if tok[0] == "P":
+                for c, v in words:
+                    if c == "P":
                         dwell_s += v / 1000.0
-                    elif tok[0] == "S":
+                    elif c == "S":
                         dwell_s += v
                 a.dwell_time_s += dwell_s
                 a.est_time_s += dwell_s
                 continue
+            if head in ("M104", "M109", "M140", "M190"):
+                for c, v in words:
+                    if c in ("S", "R"):
+                        if head in ("M104", "M109"):
+                            a.max_nozzle_temp_cmd = max(a.max_nozzle_temp_cmd, v)
+                        else:
+                            a.max_bed_temp_cmd = max(a.max_bed_temp_cmd, v)
+                continue
             if head == "M106":                      # part-cooling fan on, S0-255
-                for tok in up.split()[1:]:
-                    if tok[:1] == "S":
-                        try: cur_fan = min(1.0, max(0.0, float(tok[1:]) / 255.0))
-                        except ValueError: pass
+                for c, v in words:
+                    if c == "S":
+                        cur_fan = min(1.0, max(0.0, v / 255.0))
                 fan_ever_on = True
                 continue
             if head == "M107":                      # part-cooling fan off
                 cur_fan = 0.0
+                continue
+            if head in ("G2", "G3"):
+                # Not checked, but the toolhead does end up somewhere else.
+                a.arc_moves += 1
+                for c, v in words:
+                    if c == "X": x = v if abs_xyz else x + v
+                    elif c == "Y": y = v if abs_xyz else y + v
+                    elif c == "Z": z = v if abs_xyz else z + v
+                    elif c == "F": curF = v; f_seen = True
+                    elif c == "E": e = e + v if rel_e else v
                 continue
             if head not in ("G0", "G1"):
                 continue
 
             nx, ny, nz = x, y, z
             de = None
-            for tok in up.split()[1:]:
-                try:
-                    v = float(tok[1:])
-                except ValueError:
-                    continue
-                c = tok[0]
+            for c, v in words:
                 if c == "X": nx = v if abs_xyz else x + v; seen_x = True
                 elif c == "Y": ny = v if abs_xyz else y + v; seen_y = True
-                elif c == "Z": nz = v if abs_xyz else z + v; seen_z = True
+                elif c == "Z":
+                    nz = v if abs_xyz else z + v
+                    seen_z = True
+                    z_known = z_known or abs_xyz
+                    if z_known and nz < -1e-6:
+                        a.below_bed_moves += 1
+                        a.lowest_z = min(a.lowest_z, nz)
                 elif c == "F": curF = v; f_seen = True
                 elif c == "E":
                     de = v if rel_e else (v - e)
@@ -262,6 +328,13 @@ def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
                             a.max_fan_speed = cur_fan if a.max_fan_speed is None else max(a.max_fan_speed, cur_fan)
                         flow = de * fil_area * speed / dist
                         a.max_flow = max(a.max_flow, flow)
+                        # Klipper's own test, short moves exempt as it does.
+                        if xs_limit is not None:
+                            xsec = de * fil_area / dist
+                            if (xsec > xs_limit * 1.001 and
+                                    de > profile.nozzle_diameter * xs_limit / fil_area):
+                                a.wide_moves += 1
+                                a.max_cross_section = max(a.max_cross_section, xsec)
 
                     # ---- Effective speed (print-time model) --------------
                     # The commanded feedrate is clamped by everything Klipper
@@ -394,6 +467,10 @@ def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
                     # isn't misread as a blob deposit.
                     pending_retract += -de
 
+                # A wipe retracts while moving; count that pull-back too.
+                if dist > 0 and de is not None and de < -1e-6:
+                    pending_retract += -de
+
                 # Only fold an axis into the footprint once it has actually
                 # been commanded. The parser starts every axis at 0, so a
                 # start-G-code move that touches only Z (a lift before the
@@ -428,6 +505,43 @@ def analyze_gcode(path: str, profile: PrinterProfile = TRIDENT,
 
 
 def _evaluate(a: GcodeAnalysis, p: PrinterProfile) -> None:
+    if a.inch_mode:
+        a.issues.append(
+            "G20 (inch units) found - this file is read as millimetres, so every "
+            "check here is meaningless and every move would be 25.4x too large."
+        )
+    if a.nonfinite_values:
+        a.issues.append(
+            f"{a.nonfinite_values} non-finite value(s) (NaN/Infinity) in the file "
+            f"- the firmware cannot execute these; do not print it."
+        )
+    if a.below_bed_moves:
+        a.issues.append(
+            f"{a.below_bed_moves} move(s) go below the bed surface (lowest Z "
+            f"{a.lowest_z:.2f}) - the nozzle would crash into the plate."
+        )
+    if a.max_nozzle_temp_cmd > p.max_nozzle_temp + 0.5:
+        a.issues.append(
+            f"Nozzle temperature {a.max_nozzle_temp_cmd:.0f} C is above this "
+            f"printer's {p.max_nozzle_temp:.0f} C limit."
+        )
+    if a.max_bed_temp_cmd > p.max_bed_temp + 0.5:
+        a.issues.append(
+            f"Bed temperature {a.max_bed_temp_cmd:.0f} C is above this "
+            f"printer's {p.max_bed_temp:.0f} C limit."
+        )
+    if a.arc_moves:
+        a.issues.append(
+            f"{a.arc_moves} arc move(s) (G2/G3) were not checked - bounds, "
+            f"speeds and probe clearance along the arcs are unverified."
+        )
+    if a.wide_moves:
+        a.issues.append(
+            f"{a.wide_moves} move(s) exceed an extrusion cross-section of "
+            f"{p.max_extrude_cross_section or 4.0 * p.nozzle_diameter ** 2:.2f} mm^2 "
+            f"(worst {a.max_cross_section:.2f}). Klipper aborts such a move unless "
+            f"your printer.cfg sets max_extrude_cross_section higher."
+        )
     if a.min[0] < p.print_min_x or a.max[0] > p.print_max_x \
             or a.min[1] < p.print_min_y or a.max[1] > p.print_max_y:
         a.issues.append(

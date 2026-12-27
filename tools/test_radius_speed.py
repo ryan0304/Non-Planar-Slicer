@@ -41,6 +41,8 @@ from trident_gcode.generators.profile_spiral import build_profile_spiral
 from trident_gcode.paths import (_MIN_SPEED_SCALE, SpiralSpec, ZoneOverride,
                                  circle, radius_speed_scale, spiral_path, star)
 from trident_gcode.profile import PrinterProfile
+from trident_gcode.paths import PathPoint, spiral_path, star, circle
+from trident_gcode.point_edit import RadialPushSpec, SmoothSpec, apply_point_edits
 from trident_gcode.profile_stack import stack_from_shape
 
 _FAILURES: list[str] = []
@@ -337,7 +339,52 @@ def test_circle_barely_changes() -> None:
           "(scale is exactly 1.0 everywhere)")
 
 
+# ---------------------------------------------------------------------------
+# Point edits: path neighbours, speed_scale kept, tilt from the wall centre.
+# ---------------------------------------------------------------------------
+def test_point_smooth_neighbours_and_speed_scale():
+    spec = SpiralSpec(height=6.0, radius_speed_comp=True)
+    pts = spiral_path(spec, star(30.0, 5, 0.5))
+    smooth = SmoothSpec(iterations=6, theta_amount=1.0, t_amount=0.0)
+    out = apply_point_edits(pts, 240, smooth=smooth)
+    step = max(abs(b.z - a.z) for a, b in zip(out, out[1:]))
+    check(step < 0.01, "smoothing a spiral does not average across a whole layer",
+          "largest Z step %.4f" % step)
+    check([p.speed_scale for p in out] == [p.speed_scale for p in pts]
+          and out[500].speed_scale is not None,
+          "point edits keep the per-point speed_scale")
+    ring = [PathPoint(math.cos(2 * math.pi * i / 8), math.sin(2 * math.pi * i / 8), 0.0)
+            for i in range(16)]
+    closed = apply_point_edits(ring, 8, smooth=smooth, closed_rings=True)
+    check(abs(math.hypot(closed[0].x, closed[0].y)
+              - math.hypot(closed[3].x, closed[3].y)) < 1e-9,
+          "closed contour rings still wrap, so the seam is smoothed like the rest")
+
+
+def test_tilt_is_measured_from_the_shifted_centre():
+    spec = SpiralSpec(height=6.0, spine_offset=lambda t: (10.0 * t, 0.0))
+    pts = spiral_path(spec)
+    edited = apply_point_edits(pts, 240, radial_push=RadialPushSpec(amp_mm=1e-12))
+    worst = max(abs(p.tilt) for p in edited[240:])
+    check(worst < 1e-6, "point edits: a leaning cylinder has no wall tilt",
+          "%.3f rad" % worst)
+
+    contours = stack_from_shape(circle(30.0), 30.0, 6.0, 0.3, 240)
+    fans = {}
+    for name, spine in (("straight", None), ("leaning", lambda t: (10.0 * t, 0.0))):
+        writer = GcodeWriter(profile=PrinterProfile())
+        build_profile_spiral(writer, contours, [i * 0.3 for i in range(len(contours))],
+                             spine_offset=spine, fan_overhang_min=0.2,
+                             fan_overhang_max=1.0)
+        fans[name] = [ln for ln in writer.text().splitlines() if ln.startswith("M106")]
+    check(fans["straight"] == fans["leaning"],
+          "profile spiral: a lean alone does not drive the overhang fan",
+          "%d vs %d fan lines" % (len(fans["straight"]), len(fans["leaning"])))
+
+
 def main() -> int:
+    test_point_smooth_neighbours_and_speed_scale()
+    test_tilt_is_measured_from_the_shifted_centre()
     test_default_is_noop()
     test_scale_function()
     test_continuous_spiral_feedrates()

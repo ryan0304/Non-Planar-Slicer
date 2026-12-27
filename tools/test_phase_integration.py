@@ -30,7 +30,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -42,6 +45,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from self_test import Server, post, get  # real-server harness, reused
 
 PORT = 8791          # scratch port: never the dev server's 8777
+BURST_PORT = 8806    # second scratch server, with a job limit set
 MESH = ROOT / "tools" / "fixtures" / "meshes" / "hex_mount.stl"
 
 _FAILURES: list[str] = []
@@ -305,6 +309,69 @@ def t_mesh_base_plus_loop_fabric(srv: Server) -> None:
                   d["severity"])
 
 
+def t_burst_during_generates():
+    """A page load while generates run must not lose a request.
+
+    Its own server: it sets the job limit, and it discards the request log so
+    a burst cannot fill a pipe nobody reads and stall the server.
+    """
+    base = "http://127.0.0.1:%d" % BURST_PORT
+    env = dict(os.environ, PORT=str(BURST_PORT), TRIDENT_BIND="127.0.0.1",
+               TRIDENT_MAX_CONCURRENT_JOBS="4")
+    proc = subprocess.Popen([sys.executable, "serve.py"], cwd=ROOT, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def fetch(path, data=None, timeout=60):
+        try:
+            with urllib.request.urlopen(base + path, data, timeout=timeout) as r:
+                r.read()
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except Exception as e:
+            return type(e).__name__ + ": " + str(e)[:60]
+
+    try:
+        deadline = time.time() + 30
+        while fetch("/api/printers", timeout=2) != 200:
+            if time.time() > deadline:
+                check(False, "burst: server came up")
+                return
+            time.sleep(0.25)
+        slow = json.dumps({"height": 150, "layer_height": 0.2, "radius": 40,
+                           "pattern": "hammered"}).encode()
+        jobs = [threading.Thread(target=fetch, args=("/api/generate", slow, 600),
+                                 daemon=True) for _ in range(4)]
+        for j in jobs:
+            j.start()
+        time.sleep(1.5)
+        status = fetch("/api/generate", b"{}")
+        check(status == 503, "burst: a generate over the limit gets 503",
+              str(status))
+        results = []
+        for _ in range(4):
+            for path in ("/viewer/param_help.js", "/api/printers"):
+                burst = [threading.Thread(
+                    target=lambda p=path: results.append(fetch(p)))
+                    for _ in range(30)]
+                for t in burst:
+                    t.start()
+                for t in burst:
+                    t.join()
+        lost = [r for r in results if r != 200]
+        check(not lost, "burst: %d static and /api/printers requests during "
+              "generates, none lost or refused" % len(results),
+              "%d lost, e.g. %s" % (len(lost), lost[:2]))
+        check(any(j.is_alive() for j in jobs),
+              "burst: the generates were still running")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def main() -> int:
     if not MESH.exists():
         print("FAIL  mesh fixture missing: %s" % MESH)
@@ -316,6 +383,7 @@ def main() -> int:
         t_body_cap_does_not_break_normal_use(srv)
         t_surface_adhesion_end_to_end(srv)
         t_mesh_base_plus_loop_fabric(srv)
+    t_burst_during_generates()
 
     if _FAILURES:
         print(f"\n{len(_FAILURES)} FAILURE(S):")

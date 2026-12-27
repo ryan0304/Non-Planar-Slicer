@@ -82,7 +82,15 @@ def test_layer_height():
     ok, r = _generates(serve.generate_design, _base_body(layer_height=0.01, height=20))
     dt = time.time() - t0
     check(ok, "layer_height=0.01 clamped up, not rejected", r if not ok else "")
-    check(dt < 5.0, "layer_height=0.01 clamped FAST (no 500k-line build)",
+    # The line count is the real guard; wall time depends on how busy the PC
+    # is, so its limit is only the original hole's 20 s.
+    n_lines = r["gcode"].count("\n") if ok else 0
+    ok2, r2 = _generates(serve.generate_design,
+                         _base_body(layer_height=serve.LAYER_HEIGHT_MIN, height=20))
+    check(ok and ok2 and n_lines == r2["gcode"].count("\n") and n_lines < 150000,
+          "layer_height=0.01 builds exactly what the minimum layer height builds",
+          "%d lines" % n_lines)
+    check(dt < 20.0, "layer_height=0.01 clamped FAST (no 500k-line build)",
           f"{dt:.1f}s")
 
     ok, r = _generates(serve.generate_design, _base_body(layer_height=3))
@@ -510,6 +518,209 @@ def test_malformed_key_shape_is_reminted_not_rejected():
               "the re-minted key has the valid custom_ shape", new_key)
 
 
+_NUMERIC_FIELDS = (
+    "squish", "first_layer_spacing_factor", "spine_mm", "spine_deg",
+    "ovality", "pattern_amp", "pattern_twist", "pattern_phase",
+    "pattern_fade_in", "pattern_fade_out", "overhang_flow_k",
+    "loop_per_turn")
+
+
+def _cube(h=10.0):
+    v = [(x, y, z) for x in (0.0, 20.0) for y in (0.0, 20.0) for z in (0.0, h)]
+    faces = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6),
+             (0, 2, 6, 4), (1, 5, 7, 3))
+    return [tri for a, b, c, d in faces
+            for tri in ((v[a], v[b], v[c]), (v[a], v[c], v[d]))]
+
+
+def test_every_numeric_field():
+    """Table: every field x every parser x every kind of bad value."""
+    serve._mesh_cache_put("cube", _cube(), None)
+    mesh = dict(mode="mesh_texture", mesh_id="cube", height=0)
+    surface = dict(mode="surface", radius=12, printer="bambu_a1")
+    parsers = [
+        ("generate", serve.generate_design, {"height": 3}, _NUMERIC_FIELDS),
+        ("mesh", serve.generate_mesh_texture_design, mesh, _NUMERIC_FIELDS),
+        ("export", serve.generate_export_stl, {"height": 3},
+         ("spine_mm", "spine_deg", "ovality", "pattern_amp", "pattern_twist",
+          "pattern_phase", "pattern_fade_in", "pattern_fade_out")),
+        ("export mesh", serve.generate_export_stl, mesh,
+         ("pattern_amp", "pattern_twist", "pattern_phase",
+          "pattern_fade_in", "pattern_fade_out")),
+        ("surface", serve.generate_surface_design, surface,
+         ("squish", "first_layer_spacing_factor", "surface_amp",
+          "surface_shells")),
+    ]
+    for label, fn, extra, fields in parsers:
+        for field in fields:
+            for bad in ("abc", [1], {"a": 1}):
+                ok, detail = _rejects(fn, _base_body(**extra, **{field: bad}),
+                                      field)
+                check(ok, f"{label}: {field}={bad!r} -> ValueError", detail)
+        nulls = {f: None for f in fields}
+        ok, r = _generates(fn, _base_body(**extra, **nulls))
+        check(ok, f"{label}: null numeric fields mean the default",
+              r if not ok else "")
+
+
+def _max_chord(gcode):
+    last, worst = None, 0.0
+    for line in gcode.splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "G1":
+            continue
+        words = {p[0]: p[1:] for p in parts[1:]}
+        if "X" in words and "Y" in words:
+            pos = (float(words["X"]), float(words["Y"]))
+            if last and "E" in words:
+                worst = max(worst, ((pos[0] - last[0]) ** 2
+                                    + (pos[1] - last[1]) ** 2) ** 0.5)
+            last = pos
+    return worst
+
+
+def test_twist_is_clamped():
+    def gen(**kw):
+        return serve.generate_design(_base_body(
+            shape="star", star_depth=0.5, height=6, **kw))
+    for key in ("xy_twist", "pattern_twist"):
+        def zone(v):
+            z = {"t_lo": 0, "t_hi": 1, "blend": 0, key: v}
+            if key == "pattern_twist":
+                z.update(pattern="pleats", pattern_amp=4)
+            return gen(zone_overrides=[z])
+        for sign in (1, -1):
+            wild, limit = zone(500 * sign), zone(6 * sign)
+            check(wild["gcode"] == limit["gcode"],
+                  f"zone {key}={500 * sign} prints as {6 * sign}",
+                  _max_chord(wild["gcode"]))
+            check(any("limited" in i for i in wild["issues"])
+                  and "limited" in wild["report"],
+                  f"zone {key} clamp is reported")
+        check(not any("limited" in i for i in zone(6)["issues"])
+              and zone(6)["gcode"] != zone(3)["gcode"],
+              f"zone {key}=6 is in range: untouched and not reported")
+    pleats = dict(pattern="pleats", pattern_amp=4, pattern_waves=8)
+    check(gen(pattern_twist=1000, **pleats)["gcode"]
+          == gen(pattern_twist=3, **pleats)["gcode"],
+          "global pattern_twist=1000 prints as 3")
+    check(gen(pattern_twist=3, **pleats)["gcode"]
+          != gen(pattern_twist=2, **pleats)["gcode"],
+          "global pattern_twist 2..3 still has an effect")
+    stl = lambda v: serve.generate_export_stl(
+        _base_body(height=6, pattern_twist=v, **pleats))[0]
+    check(stl(1000) == stl(3), "STL export clamps pattern_twist the same way")
+
+
+def test_printer_nozzle_and_mode():
+    for bad in ("", 0, False, [], {}):
+        ok, detail = _rejects(serve.generate_design,
+                              _base_body(printer=bad), "unknown printer")
+        check(ok, f"printer={bad!r} rejected", detail)
+    for good in (None, "trident"):
+        ok, r = _generates(serve.generate_design,
+                           _base_body(printer=good, height=3))
+        check(ok, f"printer={good!r} accepted", r if not ok else "")
+    for bad in (5, 0, 0.05, "abc", False, [1]):
+        ok, detail = _rejects(serve.generate_design,
+                              _base_body(nozzle=bad), "nozzle")
+        check(ok, f"nozzle={bad!r} rejected", detail)
+    for good in (None, "", "0.6", 1.2):
+        ok, r = _generates(serve.generate_design,
+                           _base_body(nozzle=good, height=3))
+        check(ok, f"nozzle={good!r} accepted", r if not ok else "")
+    for bad in ("nonsense", "", 0, [1]):
+        o = serve._generate_outcome(_base_body(mode=bad))
+        check(o.get("status") == 400 and "mode" in o.get("error", ""),
+              f"generate mode={bad!r} -> 400", o.get("error"))
+        ok, detail = _rejects(serve.generate_export_stl,
+                              _base_body(mode=bad), "mode")
+        check(ok, f"export mode={bad!r} rejected", detail)
+    ok, detail = _rejects(serve.generate_export_stl,
+                          _base_body(mode="surface"), "mode")
+    check(ok, "export refuses surface mode instead of exporting a vase", detail)
+    for good in (None, "parametric"):
+        o = serve._generate_outcome(_base_body(mode=good, height=3))
+        check("result" in o, f"generate mode={good!r} accepted", o.get("error"))
+
+
+def test_nested_type_errors_are_400():
+    for extra in (dict(point_mask={"channel": serve.MASK_CHANNEL_NAMES[-1],
+                              "scale_u": None}),
+                  dict(point_protection={"protect_bottom": []}),
+                  dict(point_smooth={"iterations": [1]}),
+                  dict(amp_profile=5), dict(radius_profile=[1, 2]),
+                  dict(loop_per_turn=16, loop_row=None)):
+        o = serve._generate_outcome(_base_body(height=3, **extra))
+        check(o.get("status") == 400, f"{extra} -> 400", o.get("error"))
+
+
+def test_size_floor():
+    for field in ("radius", "height"):
+        ok, detail = _rejects(serve.generate_design,
+                              _base_body(**{field: 0.01}), field)
+        check(ok, f"{field}=0.01 rejected", detail)
+    ok, r = _generates(serve.generate_design, _base_body(radius=2.5, height=3))
+    check(ok, "a small but real part still generates", r if not ok else "")
+
+
+def test_curve_point_cap():
+    def curve(n, v):
+        return [[i / (n - 1), v] for i in range(n)]
+    for key, v in (("amp_profile", 0.0), ("radius_profile", 1.0),
+                   ("width_profile", 1.0)):
+        ok, detail = _rejects(serve.generate_design,
+                              _base_body(**{key: curve(257, v)}), "limit is 256")
+        check(ok, f"{key} with 257 points rejected", detail)
+        ok, r = _generates(serve.generate_design,
+                           _base_body(height=3, **{key: curve(256, v)}))
+        check(ok, f"{key} with 256 points accepted", r if not ok else "")
+
+
+def test_mesh_height_checked_before_slicing():
+    """The slicer is replaced by a trap: it must never be reached."""
+    serve._mesh_cache_put("cube", _cube(), None)
+    serve._mesh_cache_put("tall", _cube(2000.0), None)
+    real = serve.stack_from_mesh
+    sliced = []
+
+    def trap(*a):
+        sliced.append(a[1:])
+        raise AssertionError("sliced")
+    serve.stack_from_mesh = trap
+    try:
+        for label, body in (
+                ("requested height 2000", dict(mesh_id="cube", height=2000)),
+                ("mesh's own height 2000", dict(mesh_id="tall")),
+                ("layers x points", dict(mesh_id="cube", height=240,
+                                         printer="bambu_a1",
+                                         layer_height=0.1,
+                                         points_per_turn=2000))):
+            ok, detail = _rejects(serve.generate_mesh_texture_design, body)
+            check(ok and not sliced, f"mesh {label}: refused unsliced", detail)
+        try:
+            serve.generate_mesh_texture_design(dict(mesh_id="cube", height=150))
+        except AssertionError:
+            pass
+        check(len(sliced) == 1, "mesh: a height that fits does reach slicing")
+        sliced.clear()
+
+        for mesh_id, want in (("tall", 400), ("cube", None)):
+            h = serve.Handler.__new__(serve.Handler)
+            h.path = "/api/mesh_profile?layer_height=0.1&mesh_id=" + mesh_id
+            h.headers = {}
+            sent = []
+            h._send_json = lambda obj, status=200: sent.append(status)
+            h._handle_mesh_profile()
+            if want:
+                check(sent == [400] and not sliced,
+                      "mesh_profile: 20000 layers refused unsliced", sent)
+            else:
+                check(len(sliced) == 1, "mesh_profile: a normal mesh slices")
+    finally:
+        serve.stack_from_mesh = real
+
+
 def main() -> int:
     test_layer_height()
     test_print_speed()
@@ -525,6 +736,13 @@ def main() -> int:
     test_mesh_profile_layer_height_boundary()
     test_non_dict_json_body_is_400_not_attributeerror()
     test_malformed_key_shape_is_reminted_not_rejected()
+    test_every_numeric_field()
+    test_twist_is_clamped()
+    test_printer_nozzle_and_mode()
+    test_nested_type_errors_are_400()
+    test_size_floor()
+    test_curve_point_cap()
+    test_mesh_height_checked_before_slicing()
 
     if _FAILURES:
         print(f"\n{len(_FAILURES)} FAILURE(S):")

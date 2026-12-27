@@ -252,8 +252,8 @@ def test_happy_path():
     check(abs(report["achieved_base_height_mm"] - 0.45) < 1e-12,
           "happy path: achieved_base_height_mm is the mesh's own top (NOT layer-snapped)",
           str(report["achieved_base_height_mm"]))
-    check(report["orca_base_layers"] == 2,
-          "happy path: orca_base_layers == 2", str(report["orca_base_layers"]))
+    check(report["orca_base_layers"] == 3,
+          "happy path: orca_base_layers == 3", str(report["orca_base_layers"]))
     check(report["extrude_count"] > 0,
           "happy path: base replay extruded something", str(report["extrude_count"]))
     check("contours" in report,
@@ -685,7 +685,8 @@ def test_zone_overrides_reach_the_wall_not_the_mesh_base():
 # base + wall combined), not restarted at the wall's own layer 0 -- same fix
 # as tools/test_hybrid.py's identically-named test, for
 # build_mesh_hybrid_print(). The default fixture (scale=0.1 -> 0.45 mm mesh,
-# layer_height=0.2) gives n_base_layers = max(1, round(0.45/0.2)) = 2.
+# layer_height=0.2) slices as ceil(0.45/0.2) = 3 layers of 0.15, so that
+# the base's top lands on the mesh's own.
 # ---------------------------------------------------------------------------
 def test_fan_off_layers_counts_from_the_base():
     seam_marker = "; hybrid: non-planar wall begins here"
@@ -705,7 +706,7 @@ def test_fan_off_layers_counts_from_the_base():
         return sum(1 for ln in before.splitlines()
                    if ln.startswith("G1") and " E" in ln)
 
-    # fan_off_layers=0 (unset/default): the mesh base (2 layers) already
+    # fan_off_layers=0 (unset/default): the mesh base (3 layers) already
     # satisfies "0 layers off" -- fan must be on immediately at the seam.
     _r0, w0, _c0 = _run(FakeOrca(), fan_off_layers=0)
     text0 = w0.text()
@@ -713,22 +714,22 @@ def test_fan_off_layers_counts_from_the_base():
           "fan_off_layers=0: fan turns on immediately at the mesh seam, "
           "not one wall turn later")
 
-    # fan_off_layers=1: still <= n_base_layers(2) -- also immediate.
+    # fan_off_layers=1: still <= n_base_layers(3) -- also immediate.
     _r1, w1, _c1 = _run(FakeOrca(), fan_off_layers=1)
     text1 = w1.text()
     check(_fan_on_lands_before_wall_spiral(text1),
-          "fan_off_layers=1 (<= the mesh base's own 2 layers): fan still "
+          "fan_off_layers=1 (<= the mesh base's own 3 layers): fan still "
           "turns on immediately at the seam")
 
-    # fan_off_layers=5: n_base_layers(2) + 3 -- the mesh base already covers
-    # 2 of the 5 requested, so the wall should wait exactly 3 more full
-    # turns (3 * points_per_turn = 180 points), not all 5.
+    # fan_off_layers=5: n_base_layers(3) + 2 -- the mesh base already covers
+    # 3 of the 5 requested, so the wall should wait exactly 2 more full
+    # turns (2 * points_per_turn = 120 points), not all 5.
     _r2, w2, _c2 = _run(FakeOrca(), fan_off_layers=5)
     text2 = w2.text()
     n_before = _wall_points_before_fan_on(text2)
-    check(n_before == 3 * 60,
-          "fan_off_layers=5 with a 2-layer mesh base: fan turns on exactly "
-          "3 wall turns (180 points) into the wall, not 5",
+    check(n_before == 2 * 60,
+          "fan_off_layers=5 with a 3-layer mesh base: fan turns on exactly "
+          "2 wall turns (120 points) into the wall, not 5",
           str(n_before))
 
     # The mesh base/seam portion itself never carries a fan call, and is
@@ -762,8 +763,8 @@ def test_mesh_loop_happy_path():
     check(abs(report["achieved_base_height_mm"] - 0.45) < 1e-12,
           "mesh loop happy path: achieved_base_height_mm is the mesh's own "
           "top (NOT layer-snapped)", str(report["achieved_base_height_mm"]))
-    check(report["orca_base_layers"] == 2,
-          "mesh loop happy path: orca_base_layers == 2",
+    check(report["orca_base_layers"] == 3,
+          "mesh loop happy path: orca_base_layers == 3",
           str(report["orca_base_layers"]))
     check(report["extrude_count"] > 0,
           "mesh loop happy path: base replay extruded something",
@@ -997,6 +998,33 @@ def test_loop_fabric_blend_z_clamp_below_seam():
           f"parametric would be 2.5")
 
 
+def test_wall_waves_never_dip_into_the_mesh_base():
+    # Read from the emitted text, after the wall generator starts.
+    real = hybrid.build_profile_spiral
+    seen = {}
+
+    def spy(writer, *a, **k):
+        seen["n"] = len(writer.text().splitlines())
+        seen["top"] = k["base_z"]
+        return real(writer, *a, **k)
+
+    hybrid.build_profile_spiral = spy
+    try:
+        lowest = {}
+        for amp in (0.0, 0.3):    # 0.6 would pass the bed, and is refused
+            _r, writer, _w = _run(FakeOrca(), z_amp=amp, height=8.0,
+                                  amp_envelope=lambda t: 1.0)
+            zs = [float(w[1:]) for line in writer.text().splitlines()[seen["n"]:]
+                  if line.startswith("G1 X") and " E" in line
+                  for w in line.split() if w.startswith("Z")]
+            lowest[amp] = min(zs)
+            check(lowest[amp] >= seen["top"] - 1e-3,
+                  "wave amp %.1f: the wall never dips into the mesh base" % amp,
+                  "lowest %.3f, base top %.3f" % (lowest[amp], seen["top"]))
+    finally:
+        hybrid.build_profile_spiral = real
+
+
 def main() -> int:
     if not MESH_FIXTURE.exists():
         print(f"FAIL  mesh fixture missing: {MESH_FIXTURE}")
@@ -1018,6 +1046,7 @@ def main() -> int:
     test_mesh_loop_fan_turns_on_at_the_seam()
     test_mesh_loop_blend_matches_weighted_interpolation()
     test_loop_fabric_blend_z_clamp_below_seam()
+    test_wall_waves_never_dip_into_the_mesh_base()
 
     if _FAILURES:
         print(f"\n{len(_FAILURES)} FAILURE(S):")
