@@ -21,7 +21,7 @@ from ..paths import (_R_PATTERNS, _fade_envelope, _MAX_AMP_STEP, R_PATTERN_NAMES
                     cage_scale, radius_speed_scale, ZoneOverride, zone_weight,
                     zone_twist_integral, floor_z)
 from ..profile_stack import Contour, contour_normals, interpolate_contours
-from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z
+from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z, crowding_flow
 from .continuous_spiral import emit_loop, _overhang_fan, _fan_on_threshold
 
 # "Spiral" z_hop_type: a small in-place helical rise instead of an instant
@@ -417,13 +417,14 @@ def build_profile_spiral(
         cb_w_base = width_callback(0.0) if width_callback is not None else None
         lw_base = (writer.line_width * cb_w_base
                   if cb_w_base is not None else None)
-        for (bx, by, k), bz in zip(base_seq, base_zs):
+        base_flow = crowding_flow(radius_fn, base_seq)
+        for (bx, by, k), bz, crowd in zip(base_seq, base_zs, base_flow):
             first_disk = (k == 0)
             writer.extrude_to(
                 cx + bx, cy + by, bz,
                 speed=writer.first_layer_speed if first_disk else writer.print_speed,
                 layer_height_override=lh,
-                flow_override=first_layer_flow if first_disk else 1.0,
+                flow_override=(first_layer_flow if first_disk else 1.0) * crowd,
                 line_width_override=lw_base,
             )
         if fan_immediate:

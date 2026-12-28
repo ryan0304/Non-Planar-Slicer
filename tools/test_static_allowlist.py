@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import http.client
 import os
+import posixpath
+import re
 import shutil
 import sys
 import tempfile
@@ -25,6 +27,12 @@ sys.path.insert(0, str(ROOT))
 import serve
 
 _FAILURES: list[str] = []
+_SKIPPED: list[str] = []
+
+
+def skip(label: str) -> None:
+    print(f"SKIP  {label}")
+    _SKIPPED.append(label)
 
 
 def check(cond: bool, label: str, detail: str = "") -> None:
@@ -112,12 +120,57 @@ BLOCKED = [
 ]
 
 
+# What a browser needs to be told, by extension. A .js or .css with the wrong
+# type is refused outright by a browser that honours nosniff.
+TYPES = {
+    ".html": {"text/html"}, ".css": {"text/css"}, ".png": {"image/png"},
+    ".js": {"text/javascript", "application/javascript"},
+    ".svg": {"image/svg+xml"}, ".webp": {"image/webp"},
+}
+
+
+def _type_ok(url_or_rel, headers):
+    ext = os.path.splitext(url_or_rel)[1]
+    got = headers.get("Content-type", headers.get("Content-Type", ""))
+    return ext not in TYPES or got.split(";")[0].strip() in TYPES[ext]
+
+
+def test_real_landing(port):
+    """The landing page in this checkout: everything it links to is served.
+
+    test_landing() below proves the rules on a made-up site; this one proves
+    that the real page does not ask for something those rules refuse.
+    """
+    raw = (ROOT / "landing" / "index.html").read_bytes()
+    page = raw.decode("utf-8")
+    status, headers, body = _request(port, "GET", "/")
+    check(status == 200 and body == raw
+          and _type_ok(".html", headers), "GET / is the real landing page",
+          f"status {status} {headers}")
+    refs = set(re.findall(r'(?:src|href)="([^"#:]+)"', page))
+    for css in (ROOT / "landing" / "css").glob("*.css"):
+        for u in re.findall(r"url\(['\"]?([^)'\"#:]+)['\"]?\)",
+                            css.read_text(encoding="utf-8")):
+            refs.add("/css/" + u if not u.startswith("/") else u)
+    check(len(refs) >= 9, f"the landing page has {len(refs)} local references")
+    for ref in sorted(refs):
+        url = ref if ref.startswith("/") else "/" + ref
+        if "/../" in url:                   # as a browser would resolve it
+            url = posixpath.normpath(url)
+        status, headers, body = _request(port, "GET", url)
+        check(status == 200 and body and _type_ok(url, headers),
+              f"landing page's {ref} is served with the right type",
+              f"status {status}, {headers.get('Content-type')}")
+
+
 def test_served(port):
     for url, rel in SERVED:
         want = (ROOT / rel).read_bytes()
         status, headers, body = _request(port, "GET", url)
         check(status == 200 and body == want, f"GET {url} served",
               f"status {status}, {len(body)} bytes")
+        check(_type_ok(rel, headers), f"GET {url} has the right type",
+              str(headers.get("Content-type")))
         check(headers.get("Cache-Control") == "no-cache",
               f"GET {url} keeps Cache-Control", str(headers))
         status, headers, body = _request(port, "HEAD", url)
@@ -192,7 +245,7 @@ def test_link_cannot_escape(port):
             status, _, _ = _request(port, "GET", "/viewer/out/secret.js")
             check(status == 404, "link out of viewer/ is 404", str(status))
         else:
-            print("SKIP  link escape: cannot create a link on this system")
+            skip("link escape: cannot create a link on this system")
     finally:
         serve.REPO_ROOT = saved
         if linked:
@@ -286,7 +339,7 @@ def test_landing(port):
         if linked:
             blocked.append("/assets/out/secret.js")
         else:
-            print("SKIP  landing link escape: cannot create a link")
+            skip("landing link escape: cannot create a link")
         for url in blocked:
             for method in ("GET", "HEAD"):
                 status, _, _ = _request(port, method, url)
@@ -306,6 +359,7 @@ def main() -> int:
     thread.start()
     try:
         test_served(port)
+        test_real_landing(port)
         test_blocked(port)
         test_redirects_and_api(port)
         test_link_cannot_escape(port)
@@ -314,9 +368,9 @@ def main() -> int:
         httpd.shutdown()
         httpd.server_close()
     if _FAILURES:
-        print(f"\n{len(_FAILURES)} FAILED")
+        print(f"\n{len(_FAILURES)} FAILED, {len(_SKIPPED)} skipped")
         return 1
-    print("\nALL PASS")
+    print(f"\nALL PASS, {len(_SKIPPED)} skipped" if _SKIPPED else "\nALL PASS")
     return 0
 
 

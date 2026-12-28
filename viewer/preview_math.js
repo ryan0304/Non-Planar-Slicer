@@ -117,10 +117,11 @@
     bubbles:  function(a, b){ return Math.pow(Math.max(0, Math.sin(a) * Math.sin(b)), 1.5); },
     pleats:   function(a, b){ return tri(a); },
     hammered: function(a, b){
-      return -Math.abs(
+      // Three waves can add up past 1: hold it there, so depth means depth.
+      return -Math.min(1, Math.abs(
         (Math.sin(a) * Math.sin(b)
          + Math.sin(1.618 * a + 2.4) * Math.sin(0.7 * b + 1.3)
-         + Math.sin(0.5347 * a + 4.0) * Math.sin(1.93 * b + 2.2)) / 1.8);
+         + Math.sin(0.5347 * a + 4.0) * Math.sin(1.93 * b + 2.2)) / 1.8));
     }
   };
 

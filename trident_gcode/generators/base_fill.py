@@ -285,6 +285,52 @@ def layered_base_and_brim(
     return seq
 
 
+def crowding_flow(
+    radius_fn: Callable[[float], float],
+    seq: list[tuple[float, float, int]],
+) -> list[float]:
+    """Flow factor (0..1] for the move INTO each point of a base/brim path.
+
+    Loops are one bead apart measured against the MEAN radius. On the steep
+    flanks of a star they run much closer than that, and a full bead there
+    laid up to 4.3 times the plastic the layer has room for. Loops are scaled
+    copies of one outline, so the true gap to the next one, in beads, is
+    p / r_mean, p being the distance from the centre to the line the move runs
+    along once both its ends are scaled back onto the outline. Not taken from
+    the radius slope: a polygon outline's radius moves in steps.
+
+    Only ever reduces: where loops are further apart than a bead (star tips)
+    the flow stays nominal. Exactly 1.0 on a circle, whose output is unchanged,
+    and on the short hops from one ring to the next.
+    """
+    if not seq:
+        return []
+    r_mean = max(_mean_radius(radius_fn), 1e-6)
+    outline: dict[float, tuple[float, float]] = {}   # angles recur on every loop
+
+    def on_outline(x: float, y: float):
+        if math.hypot(x, y) < 1e-6:
+            return None                              # the centre has no angle
+        key = round(math.atan2(y, x), 6)
+        if key not in outline:
+            outline[key] = _outline_xy(radius_fn, key, 1.0)
+        return outline[key]
+
+    out = [1.0]
+    a = on_outline(seq[0][0], seq[0][1])
+    for (x, y, _k) in seq[1:]:
+        b = on_outline(x, y)
+        gap = 1.0
+        if a is not None and b is not None:
+            cross = abs(a[0] * b[1] - a[1] * b[0])
+            # Under 0.001 rad apart: a hop straight out or in, not a loop.
+            if cross > 1e-3 * math.hypot(*a) * math.hypot(*b):
+                gap = cross / (math.hypot(b[0] - a[0], b[1] - a[1]) * r_mean)
+        out.append(gap if gap < 0.995 else 1.0)
+        a = b
+    return out
+
+
 def blend_layer_z(
     seq: list[tuple[float, float, int]],
     first_layer_z: float,

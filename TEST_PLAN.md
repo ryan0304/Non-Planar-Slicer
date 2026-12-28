@@ -20,7 +20,8 @@ and check.
 | `tools/test_*.py` (unit) | One function, one module, with the Orca subprocess mocked away | That two features behave correctly *combined*, or that the server and viewer agree on anything |
 | `tools/check_regression.py` | Output is byte-identical to a known-good reference | That the reference was ever correct, or that a *new* code path (nothing to regress against yet) works at all |
 | `tools/test_phase_integration.py` | A real server, driven over real HTTP, with several features combined in one request | Anything about the browser UI -- it never touches `viewer/*.js` |
-| `viewer/dev_smoke.html?selftest=1` | Viewer logic in a real browser: panel visibility rules, draft-preview math, severity/jump wiring | Nothing about the deployed server's behavior, and it is **not hermetic** (see CLAUDE.md) -- a failure here can be your own leftover `localStorage`, not a real bug |
+| `tools/test_website.py` | A real Chrome with an empty profile, driven by mouse and keyboard against a real server: the downloaded file matches the typed values, by formulas and a parser that share nothing with the app | Drag handles on the 3D model, loop fabric geometry, touch, browsers other than Chrome, anything about the deployed copy |
+| `viewer/dev_smoke.html?selftest=1` | Viewer logic in a real browser: panel visibility rules, draft-preview math, severity/jump wiring | Nothing about the deployed server's behavior, real GPUs, touch input or other browsers |
 | Manual pass on `http://localhost:8777` | The local server and the local viewer agree, right now, on your machine | Nothing about what is actually deployed |
 | Manual pass on the live site (trident.mmucybertron.com) | What a real visitor actually gets, on the actual deployed build, with a cold browser profile | Nothing you didn't think to click -- this layer only catches what you go looking for |
 
@@ -134,9 +135,9 @@ loop fabric, hybrid planar base, zone overrides, point edits):**
       unit-test files to imply the combination works -- this repo has
       shipped "both units pass, the combination is broken" at least three
       times (see incident log).
-- [ ] Run `dev_smoke.html?selftest=1` against a clean profile (private
-      window, or clear site data first) before trusting a failure count --
-      it is not hermetic and inherited `localStorage` changes results.
+- [ ] Run `dev_smoke.html?selftest=1`. It clears `localStorage` for each group
+      and restores yours afterwards, so a failure is worth believing. Use
+      `&group=name` to repeat one group. A SKIP is not a pass.
 
 **Before telling the user a live-site fix is confirmed:**
 - [ ] Fetch the deployed `viewer/designer.js` (or relevant file) and grep for
@@ -166,6 +167,17 @@ guards against it. Newest first.
 
 | Symptom | Pattern | Now guarded by |
 |---|---|---|
+| OPEN: with a brim and a solid base, the first 10 mm or so of brim is laid in the air and the nozzle then cuts about 0.2 mm through it (`blend_layer_z` ramps down as well as up) | A rule meant for climbing applied to descending | `test_website.py` `gcode` FAILS on it (A1 square) until it is fixed; the fix changes `ref_base_brim` and the surface adhesion reference |
+| The solid base of a star got 21% to 331% too much plastic with no warning | Loop spacing measured against the mean radius only | `test_base_fill.py`, `test_website.py` |
+| An imported printer without end G-code lifted Z at 10 mm/s whatever its own limit; an `END_PRINT` macro was dropped without a note | A machine speed as a constant; two accepted names on one side, one on the other | `test_base_fill.py`, `test_website.py` `printers` |
+| Without WebGL the designer was a black area, and the generated file could not be downloaded | The download button was revealed only by the 3D viewer | `test_website.py` `nowebgl` |
+| A DANGER result still ended in the G-code viewer, about half a second later, hiding its warning (the older fix below was incomplete) | The test pinned the decision, not what was on screen; `load()` switched mode by itself | `load(..., {stay})`; dev_smoke `issues` waits for the G-code to finish loading |
+| A zone texture on a smooth wall printed 12 waves where the draft showed 10 | Settings sent only when the wall had a texture itself; server defaults filled the gap | dev_smoke `draft` compares the draft with server G-code |
+| The hammered texture cut 1.6 times deeper than its depth, in print and draft alike | Both sides agreed on the same wrong formula | `test_profile_spiral_zones.py` bounds every texture; dev_smoke `draft` |
+| A preset printed differently depending on what was loaded before it | Only the keys a preset lists were reset | dev_smoke `presets` applies every preset after three others |
+| G-code for any bed other than 235 mm was drawn off-centre | A machine size as a module constant | dev_smoke `printers` (A1 mini) |
+| "Insert G28" was never offered for a printer without homing | UI matched the wording of a server message | dev_smoke `import` |
+| Measure had Delta Y's sign wrong and could not pick a line end before a travel; zone rings trailed the pointer; Escape in a cage drag left an empty undo step | Never tested on known geometry or with a real drag | dev_smoke `measure`, `zones`, `cage` |
 | The draft lacked the generator's height floor and loop clamp, and walked STL and hybrid walls by angle instead of ring index, so it showed shapes that would not print | Two implementations of one rule, with nothing comparing them | Mirrored in `preview_math.js`; dev_smoke floor, clamp and hybrid cases |
 | After loading a file, Undo or a new design, the UI said PLA while the G-code heated for ABS or TPU | One state kept in several places; the label was not refreshed | `applyDesignToUI()` refreshes the filament control; dev_smoke V1 |
 | A design naming a custom filament missing from this browser was silently printed as PLA | A missing value replaced by a default nobody saw | Notice, and Generate refuses; dev_smoke V1 |

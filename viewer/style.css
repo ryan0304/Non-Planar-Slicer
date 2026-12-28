@@ -5521,3 +5521,10 @@ body.hints-hidden .hint {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Shown in place of the canvas when WebGL is missing (viewer.js). */
+.no-webgl {
+  position: absolute; inset: 0; display: flex; align-items: center;
+  justify-content: center; padding: 24px; text-align: center;
+  color: var(--ink); background: var(--bg); z-index: 5;
+}

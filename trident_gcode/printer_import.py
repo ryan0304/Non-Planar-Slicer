@@ -964,7 +964,7 @@ def _parse_klipper_cfg(text: str, filename: str) -> RawConfig:
                 f"params.EXTRUDER/params.BED-style hooks were found, so it "
                 f"could not be turned into a parameterized call.")
 
-    end_key, end_sect = _find_macro(sections, ("PRINT_END",))
+    end_key, end_sect = _find_macro(sections, ("PRINT_END", "END_PRINT"))
     if end_sect is not None:
         put("end_gcode", end_key, end_key, f"gcode_macro {end_key}")
 

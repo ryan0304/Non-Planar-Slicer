@@ -7,6 +7,17 @@ import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 
 const BED_X = 235, BED_Y = 235, BED_Z = 160;
 
+// Bed centre (printer mm) of the machine a G-code file was made for. The plate
+// drawn is one generic size, but the part has to sit in its middle whatever
+// the printer: a fixed 235 mm centre drew a 180 mm bed's part 27.5 mm off.
+let fileBed = [BED_X / 2, BED_Y / 2];
+function designBed() {
+  const b = window.__printerBedSize && window.__printerBedSize();
+  return b && b[0] > 0 && b[1] > 0 ? [b[0] / 2, b[1] / 2] : [BED_X / 2, BED_Y / 2];
+}
+// The centre belonging to whatever is on the canvas right now.
+function bedMid() { return viewerModeActive() ? fileBed : designBed(); }
+
 // Acceleration constant used for print time estimation (mm/s^2)
 const ACCEL = 8000;
 // Max Z-axis speed (mm/s) for time estimation cap
@@ -36,7 +47,21 @@ const OVH_RED_DEG = 55;
 
 // ---- scene setup ----------------------------------------------------------
 const wrap = document.getElementById('canvas-wrap');
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (err) {
+  // Nothing below can run without it. Say so instead of leaving a black area;
+  // the design panel, Generate and Download keep working.
+  const note = document.createElement('div');
+  note.className = 'no-webgl';
+  note.setAttribute('role', 'status');
+  note.textContent = 'The 3D view is unavailable: this browser has no WebGL. ' +
+    'You can still design, generate and download G-code. ' +
+    'To see the model, turn on hardware acceleration or use another browser.';
+  wrap.appendChild(note);
+  throw err;
+}
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 wrap.appendChild(renderer.domElement);
 
@@ -593,7 +618,7 @@ function fmtClock(secs) {
 }
 
 function parseGcode(text) {
-  const cx = BED_X / 2, cy = BED_Y / 2;
+  const cx = fileBed[0], cy = fileBed[1];
   let x = 0, y = 0, z = 0, has = false, curF = 0;
   let minz = Infinity, maxz = -Infinity, minx = Infinity, maxx = -Infinity, miny = Infinity, maxy = -Infinity;
   // Bounding box of ONLY the seam ring's own extrude moves, kept separate
@@ -972,7 +997,7 @@ function buildGeometry(d) {
   // seam-height epsilon (seamMinX stays Infinity), so a file with an
   // unusually large layer height still gets a marker instead of none.
   if (d.meta.hybridSeamZ != null && isFinite(d.minx) && isFinite(d.maxx)) {
-    const cx2 = BED_X / 2, cy2 = BED_Y / 2;
+    const cx2 = fileBed[0], cy2 = fileBed[1];
     const pad = 4; // mm, a little larger than the footprint so the edge is visible
     const haveSeamFootprint = isFinite(d.seamMinX) && isFinite(d.seamMaxX);
     const fx0 = haveSeamFootprint ? d.seamMinX : d.minx;
@@ -1023,9 +1048,9 @@ function applyXray() {
 function fitView() {
   if (!lastData) return;
   const d = lastData;
-  // cz uses BED_Y/2 - (miny+maxy)/2 (not the reverse) to match parseGcode's
+  // cz uses the bed centre - (miny+maxy)/2 (not the reverse) to match parseGcode's
   // negated printer-Y -> world-Z mapping (az = cy - y).
-  const cx = (d.minx + d.maxx) / 2 - BED_X / 2, cz = BED_Y / 2 - (d.miny + d.maxy) / 2;
+  const cx = (d.minx + d.maxx) / 2 - fileBed[0], cz = fileBed[1] - (d.miny + d.maxy) / 2;
   const h = d.maxz - d.minz, cy = (d.minz + d.maxz) / 2;
   const span = Math.max(d.maxx - d.minx, d.maxy - d.miny, h * 1.6, 12);
   const flat = h < span * 0.15;
@@ -1329,7 +1354,9 @@ function loadYield() {
   });
 }
 
-async function load(name, text) {
+// opts.bed      [x, y] bed size the file was made for; default: the selected printer
+// opts.stay     keep the current mode (a DANGER result must stay on its warning)
+async function load(name, text, opts) {
   showLoadOverlay(name);
   try {
     // Cheap upfront count for the parse-stage label; a single split() is
@@ -1337,6 +1364,8 @@ async function load(name, text) {
     const totalLines = text.split('\n').length;
     setLoadStage(`Parsing G-code... (${totalLines.toLocaleString()} lines)`);
     await loadYield();
+    const bed = opts && opts.bed;
+    fileBed = bed && bed[0] > 0 && bed[1] > 0 ? [bed[0] / 2, bed[1] / 2] : designBed();
     const parsed = parseGcode(text);      // heavy: O(lines)
 
     setLoadStage(`Analyzing supports... (${parsed.extrudeCount.toLocaleString()} segments)`);
@@ -1367,7 +1396,7 @@ async function load(name, text) {
     // strip, the telemetry card and the has-timeline class by hand, which is
     // how they survived into Design mode -- two places setting them, only one
     // ever clearing them.
-    if (window.setAppMode) window.setAppMode('viewer');
+    if (window.setAppMode && !(opts && opts.stay)) window.setAppMode('viewer');
     syncCanvasChromeForMode();             // also covers designer.js being absent
     stopPlay(); setProgress(1);            // start fully drawn
     fitView();                             // frame the camera on the model
@@ -3000,6 +3029,7 @@ function cageBindListeners() {
       }
       cageRebuildLines();
       if (cageDragCallback) cageDragCallback(changes);
+      if (window.__histCancelRun) window.__histCancelRun();
       cageEndDrag();
       cageRestyle();
       render();
@@ -3538,6 +3568,7 @@ function zoneSetHoverLock(on) {
   controls.mouseButtons.LEFT = on ? null : ZONE_LEFT_BUTTON;
 }
 
+let zoneDragAnchor = null;
 function zoneRingRebuildPlane(anchor) {
   zoneDragNormal.set(camera.position.x - controls.target.x, 0,
     camera.position.z - controls.target.z);
@@ -3618,6 +3649,7 @@ function zoneEndDrag() {
       : ring.t;
     const anchor = zoneRingAnchor(ring);
     zoneRingRebuildPlane(anchor);
+    zoneDragAnchor = anchor;
 
     zoneUpdatePointerNDC(e);
     zoneRaycaster.setFromCamera(zonePointerNDC, camera);
@@ -3689,7 +3721,9 @@ function zoneEndDrag() {
     if (!ring || !window.__zoneTFromWorldY || !window.__zoneRingDrag) return;
 
     // Recomputed every move so an orbit mid-drag cannot strand the plane.
-    zoneRingRebuildPlane(zoneRingAnchor(ring));
+    // Through the point first grabbed: the ring is resampled as it moves, so its
+    // own first vertex jumps to another angle and the plane depth with it.
+    zoneRingRebuildPlane(zoneDragAnchor || zoneRingAnchor(ring));
     zoneUpdatePointerNDC(e);
     zoneRaycaster.setFromCamera(zonePointerNDC, camera);
     if (!zoneRaycaster.ray.intersectPlane(zoneDragPlane, zoneDragPoint)) return;   // ray near-parallel -- ignore
@@ -4173,7 +4207,7 @@ let measureListenersBound = false;
 // path, plus the segment each sample came from -- so a pick can be refined onto
 // the exact segment, and so segments the scrubber has not revealed yet can be
 // excluded.
-let msX = null, msY = null, msZ = null, msSeg = null;
+let msX = null, msY = null, msZ = null, msSeg = null, msEvenN = 0;
 let msGrid = null;              // Map "ix,iy,iz" -> array of sample indices
 
 const msRaycaster = new THREE.Raycaster();
@@ -4202,7 +4236,7 @@ function measureBuildGrid() {
   const arr = measureSourceArr();
   if (!arr || arr.length < 6) return;
   const nSeg = arr.length / 6;
-  const xs = [], ys = [], zs = [], sg = [];
+  const xs = [], ys = [], zs = [], sg = [], ends = [];
   for (let s = 0; s < nSeg; s++) {
     const b = s * 6;
     const ax = arr[b], ay = arr[b + 1], az = arr[b + 2];
@@ -4215,9 +4249,22 @@ function measureBuildGrid() {
       const t = k / n;
       xs.push(ax + dx * t); ys.push(ay + dy * t); zs.push(az + dz * t); sg.push(s);
     }
+    // The next segment normally starts where this one ends. After a travel it
+    // does not, and the end of the line could not be picked at all.
+    const nb = b + 6;
+    if (nb < arr.length && (arr[nb] !== arr[b + 3] || arr[nb + 1] !== arr[b + 4] || arr[nb + 2] !== arr[b + 5])) {
+      ends.push(s);
+    }
   }
   const lb = (nSeg - 1) * 6;                        // close with the final vertex
   xs.push(arr[lb + 3]); ys.push(arr[lb + 4]); zs.push(arr[lb + 5]); sg.push(nSeg - 1);
+  // Last, and left out of the ring average (msEvenN): the end of a closed ring
+  // is its start again, and counting that spot twice pulls the centre over.
+  msEvenN = xs.length;
+  for (const s of ends) {
+    const b = s * 6;
+    xs.push(arr[b + 3]); ys.push(arr[b + 4]); zs.push(arr[b + 5]); sg.push(s);
+  }
 
   msX = new Float32Array(xs); msY = new Float32Array(ys); msZ = new Float32Array(zs);
   msSeg = new Uint32Array(sg);
@@ -4269,8 +4316,8 @@ function measureRaySpan(ray, pad) {
     // min swap sides. Subtracting cy from each without the flip gave the
     // mirror-image slab, which for an off-centre model does not contain the
     // model at all and made every measure pick miss.
-    lo = [d.minx - BED_X / 2 - pad, d.minz - pad, BED_Y / 2 - d.maxy - pad];
-    hi = [d.maxx - BED_X / 2 + pad, d.maxz + pad, BED_Y / 2 - d.miny + pad];
+    lo = [d.minx - fileBed[0] - pad, d.minz - pad, fileBed[1] - d.maxy - pad];
+    hi = [d.maxx - fileBed[0] + pad, d.maxz + pad, fileBed[1] - d.miny + pad];
   } else {
     if (!previewBounds) return null;
     const b = previewBounds;
@@ -4538,7 +4585,7 @@ if (ctxMenuEl) {
 function measureRingAt(p, band, drawn) {
   const n = msX.length;
   let sx = 0, sz = 0, count = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < msEvenN; i++) {
     if (msSeg[i] >= drawn) continue;
     if (Math.abs(msY[i] - p.y) > band) continue;
     sx += msX[i]; sz += msZ[i]; count++;
@@ -4808,7 +4855,8 @@ function measureFmt(v) { return v.toFixed(2) + ' mm'; }
 // type straight into G-code, so it was handing back a coordinate on the wrong
 // side of the bed.
 function measureFmtPt(p) {
-  return (p.x + BED_X / 2).toFixed(1) + ', ' + (BED_Y / 2 - p.z).toFixed(1) + ', ' + p.y.toFixed(1);
+  const mid = bedMid();
+  return (p.x + mid[0]).toFixed(1) + ', ' + (mid[1] - p.z).toFixed(1) + ', ' + p.y.toFixed(1);
 }
 
 function measureRow(label, value, primary) {
@@ -4841,13 +4889,13 @@ function measureRenderCard() {
       hint = measurePts.length ? 'Click the second point.' : 'Click the first point.';
     } else {
       const a = measurePts[0], b = measurePts[1];
-      // World X/Z are the machine's X/Y; world Y is the machine's Z.
+      // World X is the machine's X, world Z its NEGATED Y, world Y its Z.
       const dx = b.x - a.x, dz = b.z - a.z, dh = b.y - a.y;
       html = measureRow('From X,Y,Z', measureFmtPt(a)) +
         measureRow('To X,Y,Z', measureFmtPt(b)) +
         measureRow('Distance', measureFmt(Math.sqrt(dx * dx + dz * dz + dh * dh)), true) +
         measureRow('Delta X', measureFmt(dx)) +
-        measureRow('Delta Y', measureFmt(dz)) +
+        measureRow('Delta Y', measureFmt(-dz)) +
         measureRow('Delta Z (height)', measureFmt(dh)) +
         measureRow('In the XY plane', measureFmt(Math.hypot(dx, dz))) +
         '<div class="measure-note">' + (modeIsViewer ? 'Toolpath' : 'Draft') +
@@ -4882,8 +4930,8 @@ function measureRenderCard() {
       html = measureRow('Point X,Y,Z', measureFmtPt(p)) +
         // printerY = cy - worldZ, as measureFmtPt above -- r.cz is a
         // world-space centre and needs the same inverse, not an offset.
-        measureRow('Section centre', (r.cx + BED_X / 2).toFixed(1) + ', ' +
-          (BED_Y / 2 - r.cz).toFixed(1)) +
+        measureRow('Section centre', (r.cx + bedMid()[0]).toFixed(1) + ', ' +
+          (bedMid()[1] - r.cz).toFixed(1)) +
         measureRow('Radius to pick', measureFmt(r.radius), !closed);
       if (closed) {
         html += measureRow('Diameter', measureFmt(dia), true);
@@ -5200,7 +5248,8 @@ window.__measureAt = function (px, py, pz) {
   // (wz = cy - printerY). This hook exists to check measurement arithmetic
   // against known dimensions, so it has to land on the same point a click
   // would; the un-negated form snapped to the mirror-image point instead.
-  const wx = px - BED_X / 2, wy = pz, wz = BED_Y / 2 - py;
+  const mid = bedMid();
+  const wx = px - mid[0], wy = pz, wz = mid[1] - py;
   const drawn = measureDrawnSegs();
   let best = -1, bestD = Infinity;
   for (let i = 0; i < msX.length; i++) {
@@ -5230,7 +5279,7 @@ window.__measureState = function () {
     mode: measureMode,
     points: measurePts.map(function (p) {
       // Printer coords, same inverse as measureFmtPt: printerY = cy - worldZ.
-      return [+(p.x + BED_X / 2).toFixed(3), +(BED_Y / 2 - p.z).toFixed(3), +p.y.toFixed(3)];
+      return [+(p.x + bedMid()[0]).toFixed(3), +(bedMid()[1] - p.z).toFixed(3), +p.y.toFixed(3)];
     }),
     samples: msX ? msX.length : 0,
     cells: msGrid ? msGrid.size : 0,

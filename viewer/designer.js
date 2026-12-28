@@ -892,6 +892,15 @@
   })();
   // Debug hook (harmless in production). `run` is the open coalescing key, if
   // any -- dev_smoke.html asserts a drag stays in one run and one entry.
+  // A drag called off with Escape has put every value back: drop the undo entry
+  // its first move pushed, or the next Ctrl+Z would appear to do nothing.
+  window.__histCancelRun = function(){
+    if(histRunKey !== null && undoStack[undoStack.length - 1] === lastSnap){
+      undoStack.pop();
+      histPre = null;
+    }
+    endHistRun();
+  };
   window.__hist = function(){
     return { undo: undoStack.length, redo: redoStack.length, run: histRunKey };
   };
@@ -1638,6 +1647,8 @@
   var printerComboActiveIdx = -1; // keyboard/hover highlighted row, NOT necessarily the selection
   var printerComboOpenState = false;
   var PRINTER_BEDS = {};   // key -> [bed_x, bed_y]
+  // The viewer centres loaded G-code with this.
+  window.__printerBedSize = function(){ return PRINTER_BEDS[design.printer] || null; };
   var PRINTER_ZCAP = {};   // key -> max Z excursion below printed material (mm)
   var PRINTER_SLOPE = {};  // key -> quality_slope_max, the peak printable wave wall slope
   var PRINTER_META = {};   // key -> full /api/printers entry (custom, source_format, warnings)
@@ -2867,7 +2878,7 @@
       if(clickable) text.addEventListener('click', function(){ focusField(issue.field); });
       el.appendChild(text);
       if(issue.field === 'start_gcode'){
-        if(issue.message.indexOf('Add G28') !== -1){
+        if(/Add (a )?G28/.test(issue.message)){
           el.appendChild(makeQuickFix('Insert G28', function(){
             insertStartLine('G28                ; home all axes');
           }));
@@ -7586,9 +7597,16 @@
     // own declaration: "load/preset/reset/undo/redo"). applyDesignToUI() ends
     // in persistDesign(), un-keyed, so the entry lands as one discrete undo
     // step rather than coalescing into a neighbouring run.
+    // What a preset defines, listed or not: anything it does not list goes back
+    // to its default, so it gives the same object whatever was loaded before.
+    // Machine, material, adhesion and STL settings stay as the user set them.
+    var PRESET_OWNS = /^(star_|spine_|ovality$|pattern_|loop_|zone_overrides$|point_|hybrid_base_height$|radius_profile_smooth$|width_profile$|sil3d$|sil_mode$)/;
     function applyPreset(p){
       if(!p) return;
-      for(var k in p){ if(k !== 'name' && design.hasOwnProperty(k)) design[k] = p[k]; }
+      for(var d in DEFAULT_DESIGN){
+        if(PRESET_OWNS.test(d)) design[d] = JSON.parse(JSON.stringify(DEFAULT_DESIGN[d]));
+      }
+      for(var k in p){ if(k !== 'name' && design.hasOwnProperty(k)) design[k] = JSON.parse(JSON.stringify(p[k])); }
       design.cage = null;
       previewArmed = true;
       histLabelOnce = 'preset: ' + p.name;
@@ -8939,8 +8957,11 @@
       // design values are deliberately NOT mutated (same principle as the
       // Bottom radio above): the request is where this decision belongs, so
       // the settings return when the user leaves loops.
-    } else if(patternVal){
-      body.pattern = patternVal;
+    } else if(patternVal || zoneOverridesAnyEnabled()){
+      // A zone can carry its own texture on an otherwise smooth wall, and takes
+      // every setting it does not override from here. Left out, the server used
+      // its own defaults and printed other waves than the draft showed.
+      if(patternVal) body.pattern = patternVal;
       body.pattern_amp = design.pattern_amp;
       body.pattern_waves = Math.round(design.pattern_waves);
       body.pattern_bands = design.pattern_bands;
@@ -9099,7 +9120,18 @@
     // viewer, and the draft that should replace it never drew.
     previewArmed = true;
     if(window.clearPreview) window.clearPreview();
-    if(window.loadGcode){ window.loadGcode(j.filename, j.gcode); }
+    // load() finishes later and switches to the viewer itself, so it has to be
+    // told to stay put as well; otherwise it hides the warning again. The bed is
+    // that of the printer at the click, which may no longer be the selected one.
+    if(window.loadGcode){
+      window.loadGcode(j.filename, j.gcode, {
+        stay: !shouldSwitchToViewer(j),
+        bed: PRINTER_BEDS[generatingPrinter]
+      });
+    } else {
+      // No 3D view (viewer.js stopped at WebGL): the file must still be reachable.
+      document.getElementById('stats-group').style.display = 'block';
+    }
     // Switching to the viewer is the normal, wanted behaviour -- except when
     // the result carries a DANGER-level finding (probe-collision risk, out of
     // bounds, over Z max). Those rows live in the Design panel's Generate
@@ -9276,7 +9308,7 @@
       genBtn.disabled = false;
       hideGenProgress();
       statusEl.className = 'err';
-      statusEl.textContent = 'request failed: ' + err;
+      statusEl.textContent = requestFailedText(err);
     });
   }
 
@@ -9325,7 +9357,16 @@
     }).catch(function(){ return false; });
   }
 
+  // fetch() rejects with a bare TypeError when the server cannot be reached.
+  function requestFailedText(err){
+    return err instanceof TypeError
+      ? 'The server could not be reached. Check your connection and press Generate again.'
+      : 'The request failed: ' + ((err && err.message) || err);
+  }
+
+  var generatingPrinter = null;   // one job at a time: the button is off meanwhile
   function runGenerate(body, clickRev, isRetry){
+    generatingPrinter = body.printer;
     genBtn.disabled = true;
     statusEl.className = ''; statusEl.textContent = 'Starting...';
     dlBtn.style.display = 'none';
@@ -9421,7 +9462,7 @@
         genBtn.disabled = false;
         hideGenProgress();
         statusEl.className = 'err';
-        statusEl.textContent = 'request failed: ' + err;
+        statusEl.textContent = requestFailedText(err);
         return;
       }
       // Never got a usable stream at all -- fall back so the app still

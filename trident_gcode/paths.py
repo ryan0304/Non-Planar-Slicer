@@ -247,10 +247,12 @@ _R_PATTERNS: dict = {
     # sharp vertical pleats (triangle ridges)
     "pleats":  lambda a, b: _tri(a),
     # pseudo-random hammered-metal facets (inward dimples, deterministic)
-    "hammered": lambda a, b: -abs(
+    # Three waves can add up past 1: held there, so depth means depth (it used to
+    # cut up to 1.63 times deeper than r_amp).
+    "hammered": lambda a, b: -min(1.0, abs(
         (math.sin(a) * math.sin(b)
          + math.sin(1.618 * a + 2.4) * math.sin(0.7 * b + 1.3)
-         + math.sin(0.5347 * a + 4.0) * math.sin(1.93 * b + 2.2)) / 1.8),
+         + math.sin(0.5347 * a + 4.0) * math.sin(1.93 * b + 2.2)) / 1.8)),
 }
 
 R_PATTERN_NAMES = sorted(_R_PATTERNS.keys())

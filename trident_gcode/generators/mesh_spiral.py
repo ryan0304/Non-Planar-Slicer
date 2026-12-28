@@ -18,7 +18,7 @@ from ..mesh import (
     resample_closed,
     align_start,
 )
-from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z
+from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z, crowding_flow
 
 
 def build_mesh_spiral(
@@ -136,13 +136,14 @@ def build_mesh_spiral(
         writer.comment(
             f"solid base ({base_layers} layers) + brim ({brim_loops} loops)")
         base_zs = blend_layer_z(base_seq, base_z, lh)
-        for (bx, by, k), bz in zip(base_seq, base_zs):
+        base_flow = crowding_flow(radius_fn, base_seq)
+        for (bx, by, k), bz, crowd in zip(base_seq, base_zs, base_flow):
             first_disk = (k == 0)
             writer.extrude_to(
                 cx + bx, cy + by, bz,
                 speed=writer.first_layer_speed if first_disk else writer.print_speed,
                 layer_height_override=lh,          # disk 0: full volume, squished
-                flow_override=first_layer_flow if first_disk else 1.0,
+                flow_override=(first_layer_flow if first_disk else 1.0) * crowd,
             )
         if base_layers > 0:
             writer.set_fan(writer.fan_speed)

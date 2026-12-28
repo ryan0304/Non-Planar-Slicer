@@ -11,6 +11,7 @@ from ..paths import (SpiralSpec, PathPoint, spiral_path, bounding_radius, circle
 from ..point_edit import (MaskSpec, ProtectionSpec, FFDSpec, SmoothSpec,
                           RadialPushSpec, apply_point_edits)
 from .base_fill import (layered_base_and_brim, brim_outer_radius, blend_layer_z,
+                        crowding_flow,
                         skirt_points, skirt_outer_radius)
 
 
@@ -392,13 +393,15 @@ def build_continuous_spiral(
     # (x, y, layer): layer k prints at base_z + k*lh. Built from base_radius_fn
     # (the wall's t=0 footprint), then ovality/spine applied to the produced
     # points via base_xform -- a no-op (same list) in the byte-identical case.
-    base_seq = _xform_xy_seq(layered_base_and_brim(
+    base_plain = layered_base_and_brim(
         base_radius_fn, writer.line_width,
         first_layer_spacing=s0,
         base_layers=base_layers, brim_loops=brim_loops,
         points_per_turn=ppt, start_theta=0.0,
         base_style=base_style,
-    ), base_xform) if adhesion else []
+    ) if adhesion else []
+    base_flow = crowding_flow(base_radius_fn, base_plain)
+    base_seq = _xform_xy_seq(base_plain, base_xform)
 
     # -------- skirt: shield/purge loops printed FIRST, then retract+travel -----
     if skirt_loops > 0:
@@ -511,13 +514,13 @@ def build_continuous_spiral(
             writer.comment(
                 f"solid base ({base_layers} layers) + brim ({brim_loops} loops)")
             base_zs = blend_layer_z(base_seq, base_z, lh)
-            for (bx, by, k), bz in zip(base_seq, base_zs):
+            for (bx, by, k), bz, crowd in zip(base_seq, base_zs, base_flow):
                 first = (k == 0)
                 writer.extrude_to(
                     cx + bx, cy + by, bz,
                     speed=writer.first_layer_speed if first else writer.print_speed,
                     layer_height_override=lh,      # disk 0: full volume, squished
-                    flow_override=first_layer_flow if first else 1.0,
+                    flow_override=(first_layer_flow if first else 1.0) * crowd,
                 )
             if fan_immediate:
                 # First layer is done once disk 0 is buried; fan on for the rest.

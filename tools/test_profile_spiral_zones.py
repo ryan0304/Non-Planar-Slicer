@@ -26,7 +26,8 @@ sys.path.insert(0, str(ROOT))
 from trident_gcode.gcode import GcodeWriter
 from trident_gcode.generators.continuous_spiral import build_continuous_spiral
 from trident_gcode.generators.profile_spiral import build_profile_spiral
-from trident_gcode.paths import SpiralSpec, ZoneOverride, circle, spiral_path, star
+from trident_gcode.paths import (
+    R_PATTERN_NAMES, SpiralSpec, ZoneOverride, _r_pattern_fn, circle, spiral_path, star)
 from trident_gcode.point_edit import FFDSpec
 from trident_gcode.profile import PrinterProfile
 from trident_gcode.profile_stack import stack_from_shape
@@ -405,7 +406,18 @@ def test_profile_spiral_wall_obeys_the_floor_on_a_base():
           "flat lead-out turn is never below the turn underneath")
 
 
+def test_no_texture_goes_deeper_than_its_depth():
+    # "hammered" adds three waves and used to cut 1.6 times its depth setting.
+    for name in R_PATTERN_NAMES:
+        fn = _r_pattern_fn(name)
+        worst = max(abs(fn(a * 0.17, b * 0.13))
+                    for a in range(440) for b in range(300))
+        check(0.5 < worst <= 1.0 + 1e-9, f"{name} stays within its depth",
+              f"reaches {worst:.3f} times it")
+
+
 def main() -> int:
+    test_no_texture_goes_deeper_than_its_depth()
     test_twist_turns_the_same_way_as_spiral_path()
     test_texture_keeps_its_depth_under_twist()
     test_wave_never_goes_below_the_base_top()

@@ -21,6 +21,7 @@ non-negotiable principles documented in the project's import spec:
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -128,6 +129,18 @@ _REQUIRED_FALLBACK = {"bed_size_x": 20.0, "bed_size_y": 20.0, "z_max": 10.0}
 
 _FIRMWARES = {"klipper", "marlin", "bambu_marlin"}
 
+
+def default_lift_feed(max_z_velocity) -> int:
+    """F (mm/min) of the default end lift: 10 mm/s, or the printer's own limit."""
+    try:
+        limit = float(max_z_velocity)
+    except (TypeError, ValueError):
+        limit = 10.0
+    if not math.isfinite(limit) or limit <= 0:
+        limit = 10.0
+    return max(1, int(min(10.0, limit) * 60.0))
+
+
 _DEFAULT_START_GCODE = (
     "G28                ; home all axes\n"
     "M104 S{nozzle_temp:.0f}\n"
@@ -143,7 +156,7 @@ _DEFAULT_END_GCODE = (
     "M140 S0            ; bed off\n"
     "M107               ; fan off\n"
     "G91\n"
-    "G1 Z5 F600         ; lift\n"
+    "G1 Z5 F{lift_f}         ; lift\n"
     "G90\n"
     "M84                ; steppers off"
 )
@@ -1359,7 +1372,9 @@ def _validate(source, *, allow_raw_gcode: bool = False, repair: bool = False) ->
                                      raw=end_ext[1] or raw_end, note=note))
     else:
         clean_end, gcode_issues, stripped_end = sanitize_gcode(
-            _DEFAULT_END_GCODE, "end", allow_raw_gcode=allow_raw_gcode)
+            # The lift obeys this printer's own Z limit, not a fixed 10 mm/s.
+            _DEFAULT_END_GCODE.replace("{lift_f}", str(default_lift_feed(max_z_velocity))),
+            "end", allow_raw_gcode=allow_raw_gcode)
         issues.extend(gcode_issues)
         fields_out.append(FieldInfo("end_gcode", end_label, end_unit, end_group,
                                      value=clean_end, source="default", raw=None,
