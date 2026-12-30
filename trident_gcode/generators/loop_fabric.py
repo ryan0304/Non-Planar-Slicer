@@ -45,6 +45,9 @@ _MIN_DIP_CLEARANCE_MM = _MIN_ROW_MM + _INTERLOCK_MM
 # Following rows only: largest step of the row line's wave phase in one move,
 # so that a straight move does not cut the corner through the row below.
 _WAVE_STEP_RAD = 0.4
+# How far, in loop heights, the last dip stitch of a row would run under the
+# strand of the row's first one (measured on the stitch curve, see _seam_cap).
+_SEAM_DIG = 0.7
 
 
 def strand_height(profile) -> float:
@@ -52,8 +55,8 @@ def strand_height(profile) -> float:
     return min(max(profile.nozzle_diameter, 0.3), 0.6)
 
 
-def rows_must_follow(loop_h: float, row_mm: float, wave_amp: float,
-                     strand_h: float) -> bool:
+def rows_must_follow(mode: str, loop_h: float, row_mm: float,
+                     wave_amp: float, strand_h: float) -> bool:
     """True when waved rows may not cross (opposite phase on alternate rows).
 
     A stitch reaches loop_h - row_mm into the row below; where two crossing
@@ -61,12 +64,35 @@ def rows_must_follow(loop_h: float, row_mm: float, wave_amp: float,
     machine with a high z_amp_max drove the nozzle 3 mm into printed fabric.
     Rows may cross only while the waves add no more than half a strand, or the
     total stays at the depth row 0 may already hook into the cuff, give or take
-    half a strand. That is a limit of the process, not of a machine; z_amp_max
-    is applied separately and on top.
+    half a strand. Spikes hook into nothing: a row only presses on the tips
+    below it, so there the waves alone decide. That is a limit of the process,
+    not of a machine; z_amp_max is applied separately and on top.
     """
     half = 0.5 * strand_h + 1e-9
     return (2.0 * wave_amp > half
-            and loop_h - row_mm + 2.0 * wave_amp > _CUFF_HOOK_MM + half)
+            and (mode == "spike"
+                 or loop_h - row_mm + 2.0 * wave_amp > _CUFF_HOOK_MM + half))
+
+
+def _seam_cap(loop_h: float, dtheta: float, radius: float,
+              clear: float) -> float | None:
+    """Angle before the end of a dip row that its last stitch may climb to.
+
+    A dip stitch curls back past its own start, so it hangs partly over the
+    stitch before it. That one is still soft, but the last stitch of a row meets
+    the row's FIRST one, a whole turn old, and would climb up through it from
+    below, _SEAM_DIG of the loop height under its strand. So the last stitch
+    climbs ``clear`` mm (strand and nozzle tip) before the curl instead and
+    crosses it at the top. None where the dig is no deeper than row 0 hooks into
+    the solid cuff, the depth every fabric allows anyway.
+    """
+    if _SEAM_DIG * loop_h <= _CUFF_HOOK_MM:
+        return None
+    # The curl's reach: where u - Q sin(2 pi u) turns round.
+    u = math.acos(1.0 / (2.0 * math.pi * _LOOP_Q)) / (2.0 * math.pi)
+    curl = _LOOP_Q * math.sin(2.0 * math.pi * u) - u
+    # Not back beyond the bottom of the stitch, however short that is.
+    return min(curl * dtheta + clear / max(radius, 1e-6), 0.5 * dtheta)
 
 
 def max_moves_per_row(mode: str, stitches: int, n_waves: int,
@@ -281,7 +307,7 @@ def build_loop_fabric(
             z_clamped = True
     n_waves = max(1, spec.waves)
     cuff_turns = max(1, spec.cuff_turns)
-    follow = rows_must_follow(loop_h, row_mm, wave_amp, strand_h)
+    follow = rows_must_follow(mode, loop_h, row_mm, wave_amp, strand_h)
     stagger = spec.align != "column"
 
     intensity = 1.0 if seam_style == "fillet" else 0.0
@@ -629,10 +655,17 @@ def build_loop_fabric(
                     else:
                         _emit(th, lz, lz, 0.0)
             else:
+                cap = None
+                if k == stitches - 1:
+                    end = stitch_theta0 + dtheta
+                    cap = _seam_cap(loop_h, dtheta, _radius(end, row_c[row]),
+                                    writer.line_width + profile.nozzle_diameter)
                 for j in range(1, _SEGS_PER_STITCH + 1):
                     u = j / _SEGS_PER_STITCH
                     bell = (1.0 - math.cos(two_pi * u)) / 2.0     # 0..1..0
                     th = stitch_theta0 + dtheta * (u - _LOOP_Q * math.sin(two_pi * u))
+                    if cap is not None and 0.5 < u < 1.0:
+                        th = min(th, end - cap)
                     lz = _line_z(row, k, u, th)
                     if follow:
                         _follow(row, th, -loop_h * bell, spec.out_mm * bell, None)

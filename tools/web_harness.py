@@ -104,9 +104,14 @@ class Server:
         self.base = "http://127.0.0.1:%d" % self.port
         self.proc = None
         self.log = None
+        self.temp = None
 
     def start(self):
         env = dict(os.environ, PORT=str(self.port), PYTHONDONTWRITEBYTECODE="1")
+        # Its own temp folder: stop() kills it, and what it was just checking
+        # would stay behind (1.4 GB after three days of test runs).
+        self.temp = tempfile.mkdtemp(prefix="webtest_server_")
+        env.update(TMP=self.temp, TEMP=self.temp, TMPDIR=self.temp)
         env.update(self.env)
         self.log = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(
@@ -139,6 +144,8 @@ class Server:
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(timeout=10)
+        if self.temp:
+            shutil.rmtree(self.temp, ignore_errors=True)
 
     __enter__ = start
 

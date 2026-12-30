@@ -1454,7 +1454,7 @@ def _loop_fabric_wall_point_estimate(profile, loop_spec, base_z, wall_height,
                 and loop_h + 2.0 * wave_amp > z_cap):
             wave_amp = max(0.0, (z_cap - loop_h) / 2.0)
     strand_h = strand_height(profile)
-    follow = rows_must_follow(loop_h, row_mm, wave_amp, strand_h)
+    follow = rows_must_follow(mode, loop_h, row_mm, wave_amp, strand_h)
     if follow:
         wave_amp = 0.0      # it starts from a flat row: count from there
     cuff_hook = min(_CUFF_HOOK_MM, 0.4 * loop_h)
@@ -4231,7 +4231,7 @@ def _point_edits_on_contours(body, contours, heights, points_per_turn):
     The modifiers are defined against the printed point stream, but that stream
     is just this contour stack walked in layer-major order, and point_edit
     recovers (theta, t) from the point INDEX via _theta_t_at() -- theta from
-    i % points_per_turn, t from i / (total - 1). Flattening the rings in the
+    i % points_per_turn, t from the ring. Flattening the rings in the
     same order therefore reproduces the exact deformation the toolpath gets,
     rather than re-deriving it and risking drift.
 

@@ -345,6 +345,10 @@ def build_continuous_spiral(
     # priming loop — so the base -> wall hand-off is continuous in Z.
     wall_off = base_z + (base_layers - 1) * lh if base_layers > 0 else base_z
 
+    # Before the floor, which maps the wall by place on the bed: a radius of
+    # 1e6 mm would fill the memory with that map only to be refused below.
+    _ensure_fits(profile, cx, cy, bounding_radius(pts))
+
     # AFTER every modulation (waves, envelopes, zones, point edits): no turn
     # may sink into the one below, nor the first into the surface under it.
     floored, settled = apply_z_floor(

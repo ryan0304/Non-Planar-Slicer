@@ -120,6 +120,20 @@ def stitch_depth(moves, cell=0.1, age=3.0):
     return worst
 
 
+def under_strand(moves, old, near=0.3, step=0.1):
+    """(depth, line): how far `moves` pass below the strand `old`, within
+    `near` mm of it (the flat of a nozzle tip is about that wide)."""
+    def points(ms):
+        for m in ms:
+            n = max(1, int(math.hypot(m.xy, m.z - m.z0) / step))
+            for i in range(n + 1):
+                yield [a + (b - a) * i / n for a, b in
+                       ((m.x0, m.x), (m.y0, m.y), (m.z0, m.z))] + [m.line]
+    laid = list(points(old))
+    return max([(h - z, line) for x, y, z, line in points(moves) for u, v, h, _l in laid
+                if h > z and math.hypot(x - u, y - v) < near], default=(0.0, 0))
+
+
 def ride(moves):
     """How the wall rides on itself: (deepest place under plastic laid before,
     its line, all gaps sorted). Each place is compared with the nearest one of
@@ -155,11 +169,12 @@ def ride(moves):
 
 def stitch_hook(body, P):
     """How deep a loop stitch may reach into plastic: loop height less row
-    height, or up to 0.8 mm into the cuff. A wave on the rows adds nothing."""
+    height, or up to 0.8 mm into the cuff (a spike stands on the cuff instead).
+    A wave on the rows adds nothing."""
     top = min(P["amp"], 1.6)                 # 1.6: what the row below can carry
     row = max(0.5, min(num(body, "loop_row", 2.5), top - 0.3))
     up = max(row + 0.3, min(num(body, "loop_up", 3.5), top))
-    return max(0.8, up - row)
+    return up - row if body.get("loop_mode") == "spike" else max(0.8, up - row)
 
 
 def judge(body, res, P):
@@ -767,6 +782,17 @@ def group_errors(base):
             s, j = gen(base, dict(extra, printer="bambu_a1", **{key: v}))
             T.check(s == 400 and not PYTHON_WORDS.search(j["error"]), "%s = %r: refused in plain "
                     "words" % (key, v), (s, j.get("error")))
+    # Far too big is refused before any work that grows with the size: the map
+    # of the laid wall once ate all memory first (radius 1e308, server error).
+    for k in ({"radius": 1e5}, {"radius": 1e308}, {"height": 1e308}, {"spine_mm": 1e9},
+              {"mode": "mesh_texture", "mesh_id": "cylinder", "scale": 1e6},
+              {"mode": "surface", "radius": 1e9}):
+        t = time.time()
+        s, j = gen(base, dict({"printer": "bambu_x1c", "height": 10, "z_waves": 11, "xy_twist": 0.9,
+                               "amp_profile": [[0, 0], [.7, 3], [1, 1]]}, **k))
+        t = time.time() - t
+        T.check((s == 400 or "spine_mm" in k and s == 200) and t < 8,
+                "%s: answered at once" % k, (s, round(t, 1), str(j)[:80]))
     for block, key in (("point_smooth", "iterations"), ("point_radial_push", "amp_mm"),
                        ("point_protection", "protect_top"), ("point_mask", "scale_u")):
         s, j = gen(base, {"radius": 12, "height": 4, block: {"channel": "checker", key: "abc"}})
@@ -1309,7 +1335,10 @@ def group_stitches(base):
                     if not wave:
                         flat = d
                     # Rows that follow: as deep as without a wave. Crossing: harmless.
+                    # A spike stands on the row below: no wave drives it in.
                     most = max(0.25, flat) + 0.15 if note else 0.15 + stitch_hook(b, P)
+                    if mode == "spike":
+                        most = flat + 0.2
                     if d > most:
                         deep.append((row, up, wave, waves, round(d, 2), line))
                     share = j["stats"]["unsupported_moves"] / len(moves)
@@ -1318,12 +1347,78 @@ def group_stitches(base):
                     if wave > 1 and P["amp"] > 2 and not any("reduced from" in i for i in note):
                         if wave > 2:
                             quiet.append((row, up, wave, waves))
-                    if P["amp"] <= 1 and note:
+                    if P["amp"] <= 1 and note and mode == "dip":
                         quiet.append((row, up, wave, "changed without need"))
             T.check(not deep, "%s, %s: a waved row goes no deeper into the one below" % (key, mode),
                     deep[:4])
             T.check(not air, "%s, %s: waved rows rest on the row below" % (key, mode), air[:4])
             T.check(not quiet, "%s, %s: a reduced wave is reported" % (key, mode), quiet[:4])
+
+
+def group_seams(base):
+    """Where a turn closes on its own start: the last stitch of a row must not
+    climb up through the row's first one, and a lifted STL wall has no step."""
+    for key in ("bambu_a1", "bambu_p2s", "trident", "creality_k1"):
+        P = machine(key, INFO[key])
+        deep, loose = [], []
+        for turn, radius, k in ((42, 32, {}), (48, 12, {}), (20, 20, {}), (9, 14, {}),
+                                (39, 10.4, {"shape": "star", "star_points": 7, "star_depth": 0.43}),
+                                (30, 18, {"shape": "square", "xy_twist": 0.3}),
+                                (24, 20, {"loop_wave_amp": 3, "loop_waves": 5})):
+            for align in ("column", "stagger"):
+                for row, up in ((2.5, 3.5), (0.5, 1.4)):
+                    b = dict(k, printer=key, radius=radius, height=8, base_layers=0, loop_mode="dip",
+                             loop_per_turn=turn, loop_align=align, loop_row=row, loop_up=up)
+                    s, j = gen(base, b)
+                    tag = (turn, radius, align, row, up)
+                    if s != 200:
+                        deep.append(tag + (j.get("error"),))
+                        continue
+                    moves = [m for m in Gcode(j["gcode"]).moves if m.sec]
+                    # Row 0 hooks into the solid cuff on purpose: look above it.
+                    # Only the first and the last stitch, or the rows under
+                    # them hide what the two do to each other. Short stitches
+                    # (up to 1.1 mm) may cross as deep as row 0 hooks: 0.8 mm.
+                    rows = [m for m in moves if m.sec.startswith("row ")]
+                    for r in (1, 2, 3):
+                        ring = [m for m in rows if m.sec.startswith("row %d/" % r) and m.e > 0]
+                        if "loop_wave_amp" in k or not ring:
+                            continue
+                        n = len(ring) // turn
+                        d, line = under_strand(ring[-n:], ring[:n])
+                        # The strand up from the row below is part of that
+                        # row, and hooking into it is what holds the fabric.
+                        top = min(P["amp"], 1.6)
+                        pitch = max(0.5, min(row, top - 0.3))
+                        hook = max(pitch + 0.3, min(up, top)) - pitch
+                        if d > (hook + 0.15 if P["amp"] > 1.2 else 0.8):
+                            deep.append(tag + (r, round(d, 2), line))
+                    # The last stitch still goes as low as the rest and closes the row.
+                    if "loop_wave_amp" in k:
+                        continue
+                    first = [m for m in rows if m.sec.startswith("row 1/") and m.e > 0]
+                    n = len(first) // turn
+                    if abs(min(m.z for m in first[-n:]) - min(m.z for m in first)) > 0.02:
+                        loose.append(tag)
+        T.check(not deep, key + ": the last stitch of a row never climbs through the first", deep[:4])
+        T.check(not loose, key + ": and it still hooks as deep as the others", loose[:4])
+    for key in ("trident", "bambu_a1", "creality_ender3"):
+        bad = []
+        for what, cage in (("lift", [[[0, 0, 0]] * 6, [[0, 0, 2.5]] * 6]),
+                           ("lift the middle", [[[0, 0, 0]] * 6, [[0, 0, 1]] * 6, [[0, 0, 0]] * 6]),
+                           ("grow", [[[0, 0, 0]] * 6, [[4, 0, 1]] * 6])):
+            for lh in (0.2, 0.4):
+                s, j = gen(base, dict(printer=key, mode="mesh_texture", mesh_id="cylinder", scale=.6,
+                                      height=8, waves=0, z_waves=0, layer_height=lh,
+                                      point_ffd={"cage": cage, "strength": 1}))
+                if s != 200:
+                    bad.append((what, lh, j.get("error")))
+                    continue
+                wall = [m for m in Gcode(j["gcode"]).wall() if m.e > 0 and m.xy > 0]
+                step = max((abs(m.z - m.z0), m.line) for m in wall[1:])
+                if step[0] > 0.015:
+                    bad.append((what, lh, round(step[0], 3), step[1]))
+        T.check(not bad, key + ": an STL wall lifted by Point Edit climbs without a step", bad[:4])
 
 
 def group_brim(base):
@@ -1575,7 +1670,8 @@ ONE_SERVER = {"effects": group_effects, "fan": group_fan, "sessions": group_sess
               "printers": group_printers, "imported": group_imported, "errors": group_errors,
               "guards": group_guards, "report": group_report,
               "stream": group_stream, "export": group_export, "cli": group_cli,
-              "orca": group_orca, "stitches": group_stitches, "brim": group_brim,
+              "orca": group_orca, "stitches": group_stitches, "seams": group_seams,
+              "brim": group_brim,
               "sideways": group_sideways, "known": group_known}
 
 

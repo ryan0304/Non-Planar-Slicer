@@ -193,12 +193,15 @@ class SmoothSpec:
     strength: float = 1.0        # extra multiplier, clamped to [0,2] at parse time
 
 
-def _theta_t_at(i: int, total: int, ppt: int) -> tuple[float, float]:
+def _theta_t_at(i: int, total: int, ppt: int,
+                closed_rings: bool = False) -> tuple[float, float]:
     """Recover (theta, t) for point index i the same way spiral_path() derived
     them -- bed-anchored, independent of xy_twist/spine/ovality, matching the
     convention the existing cage already uses (`anchored to the BED, not the
-    twisted shape`)."""
-    t = i / max(total - 1, 1)
+    twisted shape`). A closed ring lies at ONE height, so all its points share
+    one t: rising along it would edit its end differently from its start, a
+    step the nozzle then cuts through on every turn."""
+    t = (i - i % ppt if closed_rings else i) / max(total - 1, 1)
     theta = TWO_PI * ((i % ppt) / ppt)
     return theta, t
 
@@ -237,7 +240,8 @@ def apply_point_edits(
     zs = [p.z for p in pts]
 
     # ---- gate: mask * protection, precomputed once per point --------------
-    gates = [gate_weight(mask, protection, *_theta_t_at(i, n, ppt)) for i in range(n)]
+    gates = [gate_weight(mask, protection, *_theta_t_at(i, n, ppt, closed_rings))
+             for i in range(n)]
 
     # ---- Point FFD: arbitrary (dx,dy,dz) displacement ----------------------
     if ffd is not None and ffd.cage:
@@ -246,7 +250,7 @@ def apply_point_edits(
             g = gates[i] * strength
             if g == 0.0:
                 continue
-            theta, t = _theta_t_at(i, n, ppt)
+            theta, t = _theta_t_at(i, n, ppt, closed_rings)
             dx, dy, dz = _ffd_sample(ffd.cage, theta, t)
             xs[i] += dx * g
             ys[i] += dy * g
