@@ -213,7 +213,7 @@ def main():
         return T.summary(time.time() - t0)
     with Server() as s, Chrome() as c:
         c.goto(s.base + "/viewer/index.html", "!!window.__zoneDebug")
-        c.click("#guide-modal-close")
+        c.click("#ux-scratch")
         for test in (test_results, test_use, test_sections):
             try:
                 test(c)

@@ -4760,9 +4760,8 @@ body.hints-hidden .hint {
 }
 
 /* =========================================================================
-   How-to-use guide -- six-slide onboarding modal. Auto-opens on a true first
-   visit (see guide.js for the exact conditions), reachable afterwards via
-   the "?" button beside #toggle-hints or the "?" key. Same neutral --accent
+   How-to-use guide -- six short pages, opened by Help in the top bar or the
+   "?" key. Same neutral --accent
    chrome as .sr-modal / .pm-modal -- neither --accent-purple (Point Edit
    only) nor the --ok/--warn/--danger trio (safety states only) belongs here.
    Height is capped and the body scrolls internally so this stays usable at
@@ -4933,101 +4932,13 @@ body.hints-hidden .hint {
   margin-top: 8px;
 }
 
-/* ---- How-to-use guide: recorded interactions ----------------------------
-   Each slide after the first carries a short sequence of PNG frames CAPTURED
-   FROM THIS APP while a real click was driven through it -- the cursor, the
-   click ring, the hover states, the progress bar and the numbers that change
-   are all things the app really did, not a drawing of what it would do. See
-   viewer/guide/README.md for how a sequence is re-shot.
-
-   Frames, not a GIF, on purpose: this UI is dark and full of soft gradients,
-   which band badly when quantised to a GIF's 256 colours; PNG frames stay
-   sharp, total less than one GIF of the same footage, and can be replayed on
-   demand instead of looping forever in the corner of the reader's eye.
-
-   guide.js builds the <img> stack on FIRST OPEN, so a user who never opens
-   the guide never downloads any of it.
-
-   Playback is a REVEAL, not a crossfade: frame i fades in on top of every
-   earlier frame, which stays opaque underneath, so .gf-on is carried by
-   frames 0..i rather than by one frame alone. A symmetric crossfade (old
-   fading out while new fades in) dips to roughly half brightness halfway
-   through and reads as a flicker on this dark UI; leaving the outgoing frame
-   lit means the box is never dimmer than a finished frame.
-
-   Colour note: the figure chrome uses --accent and neutral surface tokens
-   only. --accent-purple belongs to Point Edit Modifiers and --ok/--warn/
-   --danger to safety states; guide furniture must not borrow either, or it
-   dilutes a signal the user needs to trust elsewhere. (Frames may of course
-   *contain* those colours -- that is the app being photographed.) */
-.guide-fig {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16/10;
-  margin: 0 0 var(--sp-3);
-  overflow: hidden;
-  background: var(--surface-raised);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-}
-
-.guide-shot {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-  opacity: 0;
-  transition: opacity 140ms linear;
-}
-
-.guide-shot.gf-on {
-  opacity: 1;
-}
-
-.guide-fig:not([data-frames]) .guide-shot {
-  opacity: 1;
-}
-
-.guide-fig.gf-rewind .guide-shot {
-  transition: none;
-}
-
-.guide-fig.gf-running .guide-shot {
-  will-change: opacity;
-}
-
-.gf-caption {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 2;
-  padding: 16px 12px 7px;
-  font-size: 10px;
-  line-height: 1.35;
-  color: var(--ink-muted);
-  text-align: center;
-  background: linear-gradient(to bottom, rgba(18, 20, 23, 0), rgba(18, 20, 23, .92) 55%);
-}
-
-/* There is deliberately no Replay control. The sequence loops on its own --
-   it holds the payoff frame for a second, cuts back to the start and runs
-   again -- so a button would only ever do what the figure is about to do
-   anyway, while taking a bite out of the frame it sits on.
-
-    Reduced motion is handled in guide.js, not here, because "which frame is
-   showing" is state rather than styling: playFigure() shows the LAST frame --
-   the outcome of the click, the state the bullets describe -- and never
-   starts the loop, so the slide still says what happened without anything
-   moving. */
-
 /* ---- Right-click preset context menu on the build plate ---- */
 .preset-ctx-menu {
   position: fixed;
   z-index: 500;
   min-width: 220px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   background: var(--surface-raised);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);

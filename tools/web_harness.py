@@ -100,6 +100,7 @@ class Server:
         self.env = env or {}
         self.root = root
         self.port = port or free_port()
+        self.chosen = port is not None
         self.base = "http://127.0.0.1:%d" % self.port
         self.proc = None
         self.log = None
@@ -117,9 +118,16 @@ class Server:
                 raise RuntimeError("server exited: " + self.output())
             try:
                 urllib.request.urlopen(self.base + "/api/printers", timeout=2).read()
-                return self
             except OSError:
                 time.sleep(0.1)
+                continue
+            if self.chosen:         # the answer may come from another program on that
+                try:                # port; ours then ends, and must not pass for it
+                    self.proc.wait(timeout=2)
+                    continue
+                except subprocess.TimeoutExpired:
+                    pass
+            return self
         self.stop()
         raise RuntimeError("server did not start")
 

@@ -78,7 +78,8 @@ class LoopSpec:
     cuff_turns: int = 3           # solid anchor turns at the base
     # Row-line waviness: the row line itself undulates in Z around the
     # perimeter, phase-flipped on alternate rows so wavy rows cross/touch at
-    # the nodes (zigzag-weave fabrics). Costs Z budget: 2*wave_amp + loop
+    # the nodes (zigzag-weave fabrics); where that would drive the nozzle deep
+    # into the row below, rows wave in step instead (rows_must_follow()). Costs Z budget: 2*wave_amp + loop
     # height must fit inside the machine's z_amp_max.
     wave_amp: float = 0.0         # mm row-line wave amplitude (0 = flat rows)
     waves: int = 12               # wave repeats around the perimeter

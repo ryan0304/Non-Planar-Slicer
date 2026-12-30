@@ -306,7 +306,7 @@
       const ran = t.results.length + t.skips.length;
       if (ran !== g.plan) t.ok('the group ran every planned check', false, 'ran ' + ran + ', planned ' + g.plan);
     } catch (e) {
-      const at = String(e.stack || '').split('\n').filter(l => /dev_smoke_(view|editor|draft)/.test(l))[0] || '';
+      const at = String(e.stack || '').split('\n').filter(l => /dev_smoke_(view|editor|draft|ux_\w+)/.test(l))[0] || '';
       t.ok('the group ran to its end', false, e.message + ' ' + at.trim());
     }
     clearTimeout(timer);

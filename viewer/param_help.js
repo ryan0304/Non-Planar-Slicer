@@ -211,7 +211,7 @@ window.PARAM_HELP = {
     param: "loop_retract", def: "0 mm"
   },
   "d-loop-waveamp": {
-    desc: "Amplitude of an undulation added to the row line itself, phase-flipped on alternate rows so wavy rows cross at their nodes. Adds to the Z budget on top of Loop height -- capped by your printer profile's non-planar clearance.",
+    desc: "Amplitude of an undulation added to the row line itself, phase-flipped on alternate rows so wavy rows cross at their nodes. Where crossing would push the nozzle deep into the row below, the rows wave in step instead and the answer says so. Adds to the Z budget on top of Loop height -- capped by your printer profile's non-planar clearance.",
     param: "loop_wave_amp", def: "0 mm"
   },
   "d-loop-waves": {

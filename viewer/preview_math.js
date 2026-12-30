@@ -130,10 +130,11 @@
   // a different texture pattern/depth and/or xy-twist than the rest of the
   // print. A DIFFERENT subsystem from Point Edit Modifiers below: zones
   // change how the wall is GENERATED, Point Edit deforms it after slicing.
+  var ZONE_BLEND_MAX = 0.25;     // serve.py's _parse_zone_overrides stops there too
   function zoneWeight(z, t){
     var a = z.t_lo, d = z.t_hi;
     if(t <= a || t >= d) return 0.0;
-    var bl = Math.max(0.0, Math.min(z.blend, (d - a) / 2.0));
+    var bl = Math.max(0.0, Math.min(z.blend, ZONE_BLEND_MAX, (d - a) / 2.0));
     if(bl <= 0.0) return 1.0;
     var b = a + bl, c = d - bl;
     if(t < b) return (t - a) / bl;
@@ -143,7 +144,7 @@
   function zoneTwistIntegral(z, t){
     var a = z.t_lo, d = z.t_hi;
     if(t <= a) return 0.0;
-    var bl = Math.max(0.0, Math.min(z.blend, (d - a) / 2.0));
+    var bl = Math.max(0.0, Math.min(z.blend, ZONE_BLEND_MAX, (d - a) / 2.0));
     var b = a + bl, c = d - bl;
     if(bl <= 0.0) return (t > a) ? Math.min(t, d) - a : 0.0;
     if(t <= b) return (t - a) * (t - a) / (2.0 * bl);
@@ -802,9 +803,12 @@
     // substitution at baseZ=0/resume=false, exactly mirroring
     // build_loop_fabric()'s own cuff_top formula.
     var cuffTop = resume ? baseZ : (z0 + lf.cuffTurns * cuffLh);
+    // Like the generator: never below the first layer's own height.
+    var cuffHook = Math.max(0.0, Math.min(lf.cuffHook,
+        cuffTop - (resume ? Math.max(0.25 * strandH, 0.5 * z0) : z0)));
     var line0 = (lf.mode === 'spike')
       ? cuffTop + strandH + waveAmp
-      : cuffTop + loopH - lf.cuffHook + waveAmp;
+      : cuffTop + loopH - cuffHook + waveAmp;
     // wallTop is the wall's own ABSOLUTE top (baseZ + height), not bare
     // `height` -- a no-op at baseZ=0, but once a resumed wall sits high
     // above the bed, comparing line0 (now baseZ-anchored) against the local
@@ -1473,6 +1477,7 @@
     // Pre-allocate output: the base disk segments built above go first, then
     // totalSteps wall segments (2 endpoints * 3 coords = 6 floats each).
     var baseFloatCount = baseSegs.length;
+    window.__previewWallStart = baseFloatCount;   // viewer.js eases the wall and the base apart
     var out = new Float32Array(baseFloatCount + totalSteps * 6);
     for(var bi = 0; bi < baseFloatCount; bi++) out[bi] = baseSegs[bi];
     var amps = new Float32Array(totalSteps + 1);  // rate-limited amplitudes
@@ -1535,7 +1540,7 @@
     var zones = spec.mesh_texture_active ? null : activeZones(design);
     window.__zonePreviewBands = zones ? zones.map(function(z){
       return { y0: wallOff + z.t_lo * height, y1: wallOff + z.t_hi * height,
-               b: Math.min(z.blend, (z.t_hi - z.t_lo) / 2) * height,
+               b: Math.min(z.blend, ZONE_BLEND_MAX, (z.t_hi - z.t_lo) / 2) * height,
                ci: (z.color_idx | 0) };
     }) : null;
     // Inert bands: zones the user has placed and enabled but that override

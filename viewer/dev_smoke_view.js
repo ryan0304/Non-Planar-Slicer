@@ -166,7 +166,7 @@
       !!n && near(n[0], 20 - HALF, 0.06) && near(n[1], 0.65, 0.06) && near(n[2], HALF - 20, 0.06), JSON.stringify(n));
     t.eq('telemetry speed is F1200 = 20 mm/s', t.$('tm-speed').textContent, '20 mm/s');
     // 1 mm of 1.75 filament (2.405 mm3) over 10 mm at 20 mm/s = 4.8 mm3/s.
-    t.eq('telemetry flow is 4.8 mm3/s', t.$('tm-flow').textContent, '4.8 mm3/s');
+    t.eq('telemetry flow is 4.8 mm\u00b3/s', t.$('tm-flow').textContent, '4.8 mm\u00b3/s');
     t.eq('telemetry reads line width and layer height from the header',
       [t.$('tm-lw').textContent, t.$('tm-lh').textContent, t.$('tm-nz').textContent], ['0.45 mm', '0.30 mm', '0.40 mm']);
     t.key('Home');
@@ -186,13 +186,13 @@
     t.type('scrub', 500);
     t.ok('fixture: the marker is up before the switch', st().nozzleVisible === true, 'down');
     t.click('play');
-    t.eq('fixture: playback is running', t.$('play').textContent, '||');
+    t.eq('fixture: playback is running', t.$('play').getAttribute('aria-label'), 'Pause');
     mode('design');
     t.ok('switching back to Design hides every piece of G-code viewer canvas chrome',
       chrome.every(id => !t.shown(id)) && !wrap.classList.contains('has-timeline'), chrome.filter(t.shown, t).join(', '));
     t.ok('...and takes the generated toolpath and nozzle marker off the canvas with it',
       w.__viewFlags().pathVisible === false && st().nozzleVisible === false, JSON.stringify(w.__viewFlags()));
-    t.eq('...and stops playback, which would otherwise redraw both next frame', t.$('play').textContent, '>');
+    t.eq('...and stops playback, which would otherwise redraw both next frame', t.$('play').getAttribute('aria-label'), 'Play');
     const parked = st().drawnSegs;
     t.key('ArrowRight');
     t.eq('playback keys do nothing in Design mode', st().drawnSegs, parked);

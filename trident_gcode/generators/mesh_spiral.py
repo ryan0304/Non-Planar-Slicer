@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 
 from ..gcode import GcodeWriter
-from ..paths import floor_z
+from ..paths import floor_z, settle_wall
 from ..mesh import (
     Triangle,
     mesh_bounds,
@@ -18,7 +18,8 @@ from ..mesh import (
     resample_closed,
     align_start,
 )
-from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z, crowding_flow
+from .base_fill import (layered_base_and_brim, brim_outer_radius, blend_layer_z,
+                        crowding_flow, base_travel_index, travel_over)
 
 
 def build_mesh_spiral(
@@ -137,7 +138,11 @@ def build_mesh_spiral(
             f"solid base ({base_layers} layers) + brim ({brim_loops} loops)")
         base_zs = blend_layer_z(base_seq, base_z, lh)
         base_flow = crowding_flow(radius_fn, base_seq)
-        for (bx, by, k), bz, crowd in zip(base_seq, base_zs, base_flow):
+        hop = base_travel_index(base_layers, brim_loops, points_per_turn)
+        for i, ((bx, by, k), bz, crowd) in enumerate(
+                zip(base_seq, base_zs, base_flow)):
+            if i == hop:
+                travel_over(writer, cx + bx, cy + by, bz, travel_z_clearance)
             first_disk = (k == 0)
             writer.extrude_to(
                 cx + bx, cy + by, bz,
@@ -161,17 +166,31 @@ def build_mesh_spiral(
         return z
 
     zs: list[float] = []     # floored Z per step, so gaps follow real geometry
+    raws = [_z_at(i, j) for i in range(n_done) for j in range(n)]
     floored = 0
+    for k, raw_z in enumerate(raws):
+        z = floor_z(raw_z, zs[-n] if k >= n else None, lh, wall_off,
+                    bed_z=writer.min_print_z)
+        if z != raw_z:
+            floored += 1
+        zs.append(z)
+    # An outline that changes with height slides its points sideways: compare
+    # with the plastic really underneath as well.
+    settled = settle_wall(
+        [p[0] for c in contours for p in c], [p[1] for c in contours for p in c],
+        raws, zs, n, lh, writer.line_width, surface_z=wall_off,
+        bed_z=writer.min_print_z)
+    if settled is not None:
+        if settled.anew:
+            floored = 0
+        zs = settled.zs
+        writer.z_settle_events += settled.moved
+        writer.z_settle_worst = max(writer.z_settle_worst, settled.worst)
+    writer.z_floor_events += floored
     for i, contour in enumerate(contours):
         for j, (lx, ly) in enumerate(contour):
             x, y = cx + lx, cy + ly
-            raw_z = _z_at(i, j)
-            z = floor_z(raw_z, zs[-n] if i > 0 else None, lh, wall_off,
-                        bed_z=writer.min_print_z)
-            if z != raw_z:
-                floored += 1
-                writer.z_floor_events += 1
-            zs.append(z)
+            z = zs[i * n + j]
             # Gap-aware layer height: this contour's z at j minus the previous
             # contour's z at the same j (the point one turn below). Constant per
             # layer today, but correct once waves ramp/rotate.
@@ -184,7 +203,12 @@ def build_mesh_spiral(
                 if not _fan_on:
                     writer.set_fan(writer.fan_speed)
                     _fan_on = True
-                gap = lh if i == 0 else z - zs[-n - 1]
+                if i == 0:
+                    gap = lh
+                elif settled is not None:
+                    gap = settled.gaps[i * n + j]
+                else:
+                    gap = z - zs[(i - 1) * n + j]
                 flow = 1.0
                 speed = writer.print_speed
             writer.extrude_to(x, y, z, speed=speed,
@@ -203,6 +227,7 @@ def build_mesh_spiral(
         "layers_printed": n_done,
         "layers_skipped": skipped,
         "z_floor_events": floored,
+        "z_settle_events": settled.moved if settled is not None else 0,
         "points": n_done * n,
         "base_layers": base_layers,
         "brim_loops": brim_loops,

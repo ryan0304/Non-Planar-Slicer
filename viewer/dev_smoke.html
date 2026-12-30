@@ -11,7 +11,7 @@
         &throttle=0                           draw every frame (slow with software GL)
 
   The runner is dev_smoke_core.js; the tests are dev_smoke_view.js,
-  dev_smoke_editor.js and dev_smoke_draft.js. Every group gets its own fresh
+  dev_smoke_editor.js, dev_smoke_draft.js and dev_smoke_ux_*.js. Every group gets its own fresh
   copy of the app with empty app storage, so results do not depend on order or
   on what this browser was used for. Your own saved design, printers and
   filaments are put aside while it runs and put back at the end.
@@ -83,6 +83,9 @@
 <script src="dev_smoke_view.js"></script>
 <script src="dev_smoke_editor.js"></script>
 <script src="dev_smoke_draft.js"></script>
+<script src="dev_smoke_ux_start.js"></script>
+<script src="dev_smoke_ux_controls.js"></script>
+<script src="dev_smoke_ux_canvas.js"></script>
 <script>Smoke.main();</script>
 </body>
 </html>

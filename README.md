@@ -353,17 +353,16 @@ limits. The reset also goes on the undo stack, so **Ctrl+Z** brings the old
 design straight back. Nothing is asked on a first visit, or when the stored
 design is identical to a fresh one.
 
-**First time in? Press "How to Use?"** (top of the panel, or the **?** key). Six
-slides cover the fastest path to a print, the four design steps, the curve
-editors, the textures, and what the viewer gives you after generating. Each one
-is a short **recording of this app** rather than a diagram — the cursor, the
-hover states, the progress on the button and the numbers that change were all
-done by the real interface and captured frame by frame, so what you are shown is
-what your copy will do. The sequences loop on their own; nothing to press. It
-opens by itself on a genuine first visit and never again after that.
+**First time in?** The default vase is already on the plate, and a welcome panel
+beside it asks where to start: a picture of any preset, from scratch, your own
+STL, or a saved design. You also choose your printer there, because every limit
+follows from it. It shows once. **Help** (top bar, or the **?** key) opens a six
+page guide, and **Show me around** starts a short tour that points at the real
+controls; leave it at any step and it picks up there next time.
 
-**Starting from a preset.** A **Start from a preset...** dropdown sits just above
-the four step tabs, with eight curated, machine-safe starting points (Gentle Wave
+**Starting from a preset.** **Browse designs** shows every preset as a picture,
+with a note on the two known to give warnings. The **Start from a preset...**
+dropdown beside it, just above the four step tabs, has the same list: eight curated, machine-safe starting points (Gentle Wave
 Vase, Twisted Star, Diamond Mesh Basket, Loop Fabric Vase and friends). Picking
 one applies its whole field set as a single undo step, logged by name — the edit
 history reads `preset: Twisted Star`, not `10 settings changed`, so you can see
@@ -507,10 +506,9 @@ above it.
 
 Two ways to get a base, both on the Model step:
 
-- **Parametric base** — set **Hybrid base height (mm)** above `0` (the
+- **Parametric base** — set **Solid base height (mm)** (Model step, More settings) above `0` (the
   default, off) and the app extrudes the current shape's own silhouette
-  (circle / star / square) into a solid disk up to that height. **Hybrid
-  wall count**, **Hybrid infill density**, and **Hybrid infill pattern**
+  (circle / star / square) into a solid disk up to that height. **Solid base walls**, **Solid base infill (0-1)**, and **Solid base pattern**
   (Grid, Line, Triangles, Cubic, Gyroid, Honeycomb, Concentric,
   Rectilinear) control it the way OrcaSlicer's own Strength settings would.
   Every height (curves, zones, twist, texture) still refers to the whole
@@ -1006,7 +1004,8 @@ python generate.py --base-layers 2 --brim 3 --first-layer-squish 0.75 --out pot.
 - `--brim N` adds `N` outward loops beyond the outline at the base height, printed
   **first**; the brim spirals inward and hands straight off to the base fill, which
   fills inward and back out, which hands off to the wall. Brim -> base -> wall is a
-  single unbroken path. The footprint check accounts for the brim's extra width.
+  single unbroken path (with an odd number of base layers the first disk starts at
+  the centre, reached from the brim by one lifted travel). The footprint check accounts for the brim's extra width.
 
 **The base is built from the wall's own bottom cross-section**, not from the
 nominal outline: the radius envelope (silhouette), the control cage, ovality and
@@ -1081,16 +1080,19 @@ Sorted roughly by what they protect:
 | `test_hybrid.py`, `test_mesh_hybrid.py` | the hybrid planar base, parametric and mesh-based, including the loop-fabric variants |
 | `test_surface_spiral.py` | the conformal shell and its adhesion package |
 | `test_orca_slice.py`, `test_orca_gcode_parser.py` | the OrcaSlicer boundary: profile JSON, and the fail-closed parser for its output |
-| `test_orca_live_integration.py` | the real subprocess — **skips cleanly** when no OrcaSlicer is installed |
 | `test_mesh.py`, `test_mesh_geometry.py` | STL loading, slicing, and the seam-ring sampling the hybrid wall lands on |
 | `test_serve_limits.py`, `test_serve_mesh_params.py`, `test_serve_input_validation.py` | the request boundary: size ceilings, per-session mesh cache, parameter clamping (layer_height/print_speed/line_width/radius/height/base/brim/skirt/z_waves/pattern fields, non-dict JSON bodies, the mesh_profile query-string boundary, malformed-key printer re-minting) |
 | `test_config_overrides.py` | the CLI config file's "machine" overrides: non-finite/non-numeric/wrong-type rejection, the whole-profile printer_validate re-check, and that generate.py never hands this a shared profile instance |
 | `test_issue_severity.py` | that every machine-safety message is explicitly classified, so a reword cannot silently downgrade a risk to a note |
 | `test_report_extra_issues.py` | that scope warnings reach the visible report, not just a count |
-| `test_base_fan_curve.py`, `test_fan_off_layers.py`, `test_radius_speed.py`, `test_profile_spiral_zones.py` | cooling curves, fan timing, radius-based speed, zone overrides |
+| `test_base_fan_curve.py`, `test_radius_speed.py`, `test_profile_spiral_zones.py` | cooling curves, radius-based speed, zone overrides |
 | `test_static_allowlist.py` | which files the server will hand out: the app's own assets are served; source, docs, directory listings and path tricks are 404 |
 | `test_base_fill.py` | the solid base gets the plastic its area has room for on circles and stars; the default end lift obeys the printer's Z limit |
+| `test_ui_engine.py` | every setting the page can send, judged by its G-code with an independent reader: random valid designs (all printers, STL, surface, loop fabric), random broken requests, the effect of each control, fan timing, imported printers, export, CLI, calibration, real OrcaSlicer bases. A failure prints its seed and the shortest request; `--only`, `--n`, `--seed`, `--body FILE`. Its `known` group shows the open bugs as SKIP |
 | `test_website.py` | the whole site as a visitor uses it, in a real Chrome: landing page, typing a design, downloading the G-code and checking it with an independent parser, STL in/out, printer import, errors. `--headed` to watch, `--only GROUP`, `--shots DIR` for pictures, `--with-browser-suite` to add the suite below; without Chrome or OrcaSlicer those groups are counted as SKIP |
+| `test_ui_view.py` | the 3D view and STL by hand: real mouse, wheel, keys and fingers on zones, cage handles, Point Edit, measure, the G-code viewer, every planar-base setting, then a seeded random walk. After each action picture, stored design and request must agree. `--only GROUP`, `--seed N --steps N` to repeat a walk, `--root DIR` to test another checkout |
+| `test_ui_flow.py` | machine, files and Generate with real mouse, keys and touch, in Chrome behind a proxy that can delay or drop answers: welcome, printers, filaments, files, stopping, warnings, a server restart, two tabs; ends with a seeded random walk (`--seed`, `--steps`) after which screen, kept design and request must agree. `--only GROUP`, `--root DIR` to test another copy |
+| `test_ui_panel.py` | the settings panel by real mouse, keyboard and touch: every setting to both limits and back, undone and redone; the curve editors; after each action screen, stored design and request must agree; plus a seeded random visitor (`--only walk --seed N --steps N`) |
 | `test_viewer_search_index.py` | the control-search index the UI (and the warning rows' **Show setting**) rely on |
 | `test_phase_integration.py` | **cross-component** — see below |
 
@@ -1166,10 +1168,13 @@ viewer/viewer.js                Three.js scene, playback, telemetry (incl. the h
 viewer/designer.js              design wizard, curve editors, cage editor, undo/redo/persistence
 viewer/preview_math.js          live draft geometry (wall + base disks), mirrors the Python generators
 viewer/param_help.js            per-control help text shown in the design panel
-viewer/guide.js                 the "How to Use?" onboarding guide and its frame player
-viewer/guide/                   its frames: recordings of this app, one directory per slide
+viewer/guide.js                 the "How to use" guide and the first-visit rule
+viewer/ux_start.js, .css        welcome, preset gallery, tour, session picture
+viewer/ux_controls.js, .css     sliders, More settings, step bar, footer Generate, phone sheet
+viewer/ux_canvas.js, .css       eased draft and camera, progress and result cards, toasts
+viewer/guide/                   old recordings of the guide, no longer shown
 viewer/dev_smoke.html           dev-only viewer self-test page (see Tests)
-viewer/dev_smoke_*.js           its runner (core) and checks (view, editor, draft)
+viewer/dev_smoke_*.js           its runner (core) and checks (view, editor, draft, ux_*)
 examples/cal/                   calibration G-code files (generated by calibrate.py)
 regression_ref/                 reference G-code checked by tools/check_regression.py
 ```

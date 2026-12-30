@@ -1,0 +1,500 @@
+/* ux_start.css - welcome, preset gallery, tour, session picture (ux_start.js).
+   Ordinary --accent chrome. --warn appears only on real warnings. */
+
+/* ---- cards ---- */
+.uxs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--sp-3);
+}
+
+.uxs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: var(--sp-2);
+  text-align: left;
+  font-family: var(--font-ui);
+  color: var(--ink);
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.uxs-card:hover,
+.uxs-card:focus-visible {
+  border-color: var(--accent);
+}
+
+.uxs-pic {
+  display: block;
+  width: 100%;
+  height: 150px;
+  margin-bottom: 4px;
+  background: var(--input-bg);
+  border-radius: var(--radius-sm);
+}
+
+.uxs-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.uxs-line,
+.uxs-size {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.uxs-size {
+  color: var(--ink-muted);
+  min-height: 1.4em;
+}
+
+.uxs-warn {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--warn);
+}
+
+.uxs-warn-mark {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 700;
+  text-align: center;
+}
+
+/* ---- gallery dialog ---- */
+.uxs-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 58;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.uxs-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, .7);
+}
+
+.uxs-gallery {
+  position: relative;
+  width: min(940px, 94vw);
+  max-height: 92vh;
+  overflow-y: auto;
+  padding: var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+}
+
+.uxs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.uxs-gallery h2,
+.uxs-welcome h2,
+.uxs-tcard h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  font-family: var(--font-ui);
+  color: var(--ink);
+}
+
+.uxs-lead,
+.uxs-foot {
+  margin: var(--sp-1) 0 var(--sp-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.uxs-foot {
+  margin: var(--sp-3) 0 0;
+  color: var(--ink-muted);
+}
+
+/* ---- welcome: covers the settings panel, leaves the plate in view ---- */
+.uxs-welcome {
+  position: fixed;
+  z-index: 40;
+  left: 0;
+  top: var(--top-bar-h);
+  bottom: 0;
+  width: min(470px, 60vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  box-shadow: var(--shadow-float);
+  animation: uxs-in .2s ease-out;
+}
+
+@keyframes uxs-in {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+
+.uxs-welcome h2:focus {
+  outline: none;
+}
+
+.uxs-whead {
+  flex: none;
+  padding: var(--sp-4) var(--sp-4) 0;
+}
+
+.uxs-safety {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-sm);
+}
+
+.uxs-wbody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-3) var(--sp-4);
+}
+
+.uxs-wfoot {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--line);
+}
+
+.uxs-wfoot .btn,
+.uxs-prow .btn {
+  min-height: 30px;
+}
+
+.uxs-wfoot .btn {
+  flex: 1 1 40%;
+}
+
+.uxs-printer {
+  margin-bottom: var(--sp-3);
+}
+
+.uxs-printer label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.uxs-prow {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.uxs-prow select {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  color: var(--ink);
+  background-color: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.uxs-prow select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.uxs-limits,
+.uxs-msg {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.uxs-msg {
+  padding: 6px 10px;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.uxs-msg-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.uxs-grid-small {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+.uxs-grid-small .uxs-card {
+  padding: 6px;
+}
+
+.uxs-grid-small .uxs-pic {
+  height: 92px;
+}
+
+.uxs-grid-small .uxs-name {
+  font-size: 12.5px;
+}
+
+.uxs-grid-small .uxs-line,
+.uxs-grid-small .uxs-warn {
+  font-size: 11.5px;
+}
+
+/* The size is in the gallery; here there is only room for what it is. */
+.uxs-grid-small .uxs-size {
+  display: none;
+}
+
+/* ---- chosen picture on its way to the plate ---- */
+.uxs-ghost {
+  position: fixed;
+  z-index: 45;
+  pointer-events: none;
+}
+
+/* ---- note after a preset (only when nobody provides UX.toast) ---- */
+.uxs-note {
+  position: fixed;
+  z-index: 45;
+  left: 50%;
+  bottom: 88px;
+  transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  gap: var(--sp-3);
+  width: max-content;
+  max-width: min(560px, 92vw);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+}
+
+.uxs-note.on {
+  display: flex;
+}
+
+.uxs-note .btn {
+  flex: none;
+  min-height: 28px;
+}
+
+/* ---- entry points ---- */
+.preset-bar #ux-browse {
+  flex: 1 1 0;
+  min-height: 28px;
+}
+
+#ux-help-btn {
+  min-height: 26px;
+}
+
+/* ---- tour ---- */
+.uxs-tour {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+}
+
+.uxs-hole {
+  position: absolute;
+  border: 2px solid var(--accent);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 200vmax rgba(0, 0, 0, .6);
+}
+
+.uxs-tour {
+  overflow: hidden;
+}
+
+.uxs-tcard {
+  position: absolute;
+  width: min(330px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  padding: var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+}
+
+.uxs-tcard p {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.uxs-tcard .uxs-count {
+  margin: 0 0 2px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.uxs-trow {
+  display: flex;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+
+.uxs-trow .btn {
+  min-height: 30px;
+}
+
+.uxs-trow .btn:first-child {
+  margin-right: auto;
+}
+
+/* ---- session dialog, guide ---- */
+.sr-picture {
+  display: block;
+  width: 100%;
+  height: 170px;
+  margin-bottom: var(--sp-3);
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.sr-picture[hidden] {
+  display: none;
+}
+
+.guide-show {
+  margin-top: var(--sp-3);
+  min-height: 28px;
+}
+
+/* ---- phones: the sheet takes the lower part, the vase stays above it ---- */
+@media (max-width: 900px) {
+  .uxs-welcome {
+    right: 0;
+    width: auto;            /* top and bottom are set in ux_start.js */
+    border-right: none;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+
+  #ux-help-btn {
+    background: none;
+    border-color: transparent;
+  }
+
+  .uxs-gallery {
+    padding: var(--sp-3);
+  }
+
+  .uxs-wfoot .btn,
+  .uxs-prow .btn,
+  .uxs-prow select,
+  .uxs-trow .btn,
+  .uxs-note .btn,
+  .uxs-head .btn,
+  .guide-show,
+  #guide-modal .btn,
+  .sr-modal-footer .btn,
+  .preset-bar #ux-browse,
+  #ux-help-btn {
+    min-height: 44px;
+  }
+
+  .uxs-head .btn,
+  .uxs-note .btn-icon {
+    min-width: 44px;
+  }
+}
+
+/* Short windows and high zoom: scroll the welcome as a whole, or the pictures
+   would be left a strip of a few pixels. */
+@media (max-height: 620px), (max-width: 600px) {
+  .uxs-welcome {
+    display: block;
+    overflow-y: auto;
+  }
+
+  .uxs-wbody {
+    overflow: visible;
+  }
+}
+
+/* Phone: the note sits over the model, not over the settings it talks about. */
+@media (max-width: 600px) {
+  .uxs-note {
+    top: calc(var(--top-bar-h) + 8px);
+    bottom: auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .uxs-gallery .uxs-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-2);
+  }
+
+  .uxs-gallery .uxs-pic {
+    height: 120px;
+  }
+
+  .uxs-whead {
+    padding: var(--sp-3) var(--sp-3) 0;
+  }
+
+  .uxs-wbody,
+  .uxs-wfoot {
+    padding: var(--sp-2) var(--sp-3);
+  }
+
+  .uxs-grid-small {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .uxs-limits {
+    font-size: 11.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uxs-welcome {
+    animation: none;
+  }
+}

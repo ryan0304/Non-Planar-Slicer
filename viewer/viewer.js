@@ -47,6 +47,9 @@ const OVH_RED_DEG = 55;
 
 // ---- scene setup ----------------------------------------------------------
 const wrap = document.getElementById('canvas-wrap');
+// Easing, progress and the result card (ux_canvas.js). Null when it is missing:
+// everything below then changes at once, as it always did.
+const uxc = (window.UX && window.UX.canvas) || null;
 let renderer;
 try {
   renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -81,6 +84,8 @@ camera.position.set(BED_X * 0.9, BED_Z * 1.1, BED_Y * 1.3);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = false;   // on-demand rendering instead of a perpetual loop
+controls.minDistance = 2;         // nearer or farther there is nothing left to see
+controls.maxDistance = 3000;
 controls.target.set(0, BED_Z * 0.25, 0);
 
 scene.add(new THREE.AmbientLight(0xffffff, 0.9));
@@ -332,6 +337,8 @@ let pathMat = null;     // toolpath bead material (for X-ray toggling)
 let progress = 1;       // 0..1 fraction of the print drawn (segment-based; master variable)
 let xrayOn = false;     // X-ray view: transparent path + dimmed bed (see-through)
 let playing = false;
+let fitOnShow = false;
+let viewFramed = false; // the camera has been put on a model once; from then on its angle is the user's
 let speedMult = 8;      // playback speed multiplier (1x = real print time), from the speed selector
 let playT = 0;          // play clock in seconds, along the extrude-only segT[] timeline
 
@@ -1045,28 +1052,97 @@ function applyXray() {
 // Frame the camera on the loaded model (not the whole bed). Flat prints (e.g.
 // a single-layer calibration disk) get a steep, near-top-down view so the
 // spiral fill is actually visible; tall prints get the classic 3/4 view.
-function fitView() {
-  if (!lastData) return;
-  const d = lastData;
-  // cz uses the bed centre - (miny+maxy)/2 (not the reverse) to match parseGcode's
-  // negated printer-Y -> world-Z mapping (az = cy - y).
-  const cx = (d.minx + d.maxx) / 2 - fileBed[0], cz = fileBed[1] - (d.miny + d.maxy) / 2;
-  const h = d.maxz - d.minz, cy = (d.minz + d.maxz) / 2;
-  const span = Math.max(d.maxx - d.minx, d.maxy - d.miny, h * 1.6, 12);
-  const flat = h < span * 0.15;
-  const dist = span * 1.55;
+//
+// instant    no camera move, the view is simply there
+// keepAngle  look from where the user looks now; only distance and centre change
+function fitView(instant, keepAngle) {
+  let box = null;
+  if (viewerModeActive()) {
+    if (!lastData) return;
+    const d = lastData;
+    // z uses the bed centre - (miny+maxy)/2 (not the reverse) to match parseGcode's
+    // negated printer-Y -> world-Z mapping (az = cy - y).
+    box = {
+      cx: (d.minx + d.maxx) / 2 - fileBed[0], cy: (d.minz + d.maxz) / 2, cz: fileBed[1] - (d.miny + d.maxy) / 2,
+      wide: Math.max(d.maxx - d.minx, d.maxy - d.miny), h: d.maxz - d.minz
+    };
+  } else if (previewBounds) {
+    const p = previewBounds;                    // already world axes: y is up
+    box = {
+      cx: (p.minx + p.maxx) / 2, cy: (p.miny + p.maxy) / 2, cz: (p.minz + p.maxz) / 2,
+      wide: Math.max(p.maxx - p.minx, p.maxz - p.minz), h: p.maxy - p.miny
+    };
+  } else {
+    // Nothing designed yet: the plate, as the page first shows it.
+    cameraTo(new THREE.Vector3(BED_X * 0.9, BED_Z * 1.1, BED_Y * 1.3), new THREE.Vector3(0, BED_Z * 0.25, 0), instant);
+    return;
+  }
+  const span = Math.max(box.wide, box.h * 1.6, 12);
+  const flat = box.h < span * 0.15;
+  // A canvas taller than it is wide shows less to the sides.
+  const dist = span * 1.7 * Math.max(1, 1 / (camera.aspect || 1));
   const elev = flat ? 1.15 : 0.55;          // steeper for flat prints
   // Positive Z offset from the model centre = the FRONT side of the bed
   // (world +Z is printer Y=0 after the negated mapping above), so this is a
   // deliberate front-right-above 3/4 view, matching the initial
   // camera.position.set() near the top of this file -- not an accident of
   // the sign of `dist`.
-  camera.position.set(cx + dist * Math.cos(elev) * 0.75,
-    cy + dist * Math.sin(elev),
-    cz + dist * Math.cos(elev) * 0.75);
-  controls.target.set(cx, cy, cz);
-  controls.update();
-  render();
+  const target = new THREE.Vector3(box.cx, box.cy, box.cz);
+  const off = new THREE.Vector3(Math.cos(elev) * 0.75, Math.sin(elev), Math.cos(elev) * 0.75).multiplyScalar(dist);
+  if (keepAngle) {
+    const now = camera.position.clone().sub(controls.target);
+    if (now.lengthSq() > 1e-6) off.copy(now.setLength(off.length()));
+  }
+  cameraTo(target.clone().add(off), target, instant);
+}
+
+// The one way the camera moves by itself. It turns round the target instead of
+// cutting straight through the model, and any press or key ends it at once.
+let userView = false;       // the user has set this view; do not take it from them
+controls.addEventListener('start', () => { userView = true; });
+function cameraTo(toPos, toTarget, instant) {
+  const a = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  const b = new THREE.Spherical().setFromVector3(toPos.clone().sub(toTarget));
+  const from = controls.target.clone();
+  const land = () => {
+    camera.position.copy(toPos);
+    controls.target.copy(toTarget);
+    controls.update();
+  };
+  userView = false;
+  // Spin turns the camera itself; two movements at once would fight.
+  if (instant || !uxc || controls.autoRotate) {
+    if (uxc) uxc.drop('camera');
+    land(); render();
+    return;
+  }
+  let turn = b.theta - a.theta;
+  turn = Math.atan2(Math.sin(turn), Math.cos(turn));      // the short way round
+  const s = new THREE.Spherical();
+  const moved = uxc.tween('camera', {
+    ms: 420, weight: drawWeight(),
+    step(e) {
+      if (e >= 1) { land(); return; }
+      s.set(a.radius + (b.radius - a.radius) * e, a.phi + (b.phi - a.phi) * e, a.theta + turn * e).makeSafe();
+      controls.target.lerpVectors(from, toTarget, e);
+      camera.position.setFromSpherical(s).add(controls.target);
+      camera.lookAt(controls.target);
+    }
+  });
+  if (!moved) render();
+}
+// Roughly how much one frame has to draw, in draft lines. A printed bead is a
+// lit box and costs about ten of them.
+function drawWeight() {
+  if (pathObj && pathObj.visible) return animSeg * 10;
+  return previewObj ? previewPositions.length / 6 : 1;
+}
+// Is any of the loaded print inside the picture?
+function modelInView() {
+  const d = lastData, v = new THREE.Vector3();
+  camera.updateMatrixWorld();
+  v.set((d.minx + d.maxx) / 2 - fileBed[0], (d.minz + d.maxz) / 2, fileBed[1] - (d.miny + d.maxy) / 2).project(camera);
+  return Math.abs(v.x) < 1 && Math.abs(v.y) < 1 && v.z < 1;
 }
 
 let gcodeTitleEl = null;
@@ -1138,7 +1214,7 @@ function showStats(name, d) {
     set('s-zrate', zr.toFixed(1) + ' mm/s (limit unknown)');
     zrateEl.classList.remove('state-danger');
   }
-  set('s-time', d.estTime || '--');
+  set('s-time', d.estTime || '--');            // d.estTime is the server's own figure for a generated file
   set('s-risk', d.riskyCount != null ? d.riskyCount.toLocaleString() : '--');
   document.getElementById('s-risk').classList.toggle('state-warn', !!d.riskyCount);
   // Legend labels are owned by updateLegend so they stay correct in every
@@ -1277,10 +1353,39 @@ function sparkSeek(e) {
   function setTelemetryCollapsed(collapsed) {
     card.classList.toggle('collapsed', collapsed);
     toggleBtn.setAttribute('aria-expanded', String(!collapsed));
-    localStorage.setItem(TM_KEY, collapsed ? '1' : '0');
   }
-  setTelemetryCollapsed(localStorage.getItem(TM_KEY) === '1');
-  toggleBtn.addEventListener('click', () => setTelemetryCollapsed(!card.classList.contains('collapsed')));
+  // Closed on a small screen, where it would cover the print. A choice is kept.
+  const kept = localStorage.getItem(TM_KEY);
+  setTelemetryCollapsed(kept === null ? window.innerWidth <= 900 : kept === '1');
+  toggleBtn.addEventListener('click', () => {
+    const c = !card.classList.contains('collapsed');
+    setTelemetryCollapsed(c);
+    localStorage.setItem(TM_KEY, c ? '1' : '0');
+  });
+}
+
+// Which layer is under the mouse on the strip or the slider: words only, so it
+// costs no drawing. The strip runs over the moves, the slider over the time.
+{
+  const tip = document.getElementById('tl-hover');
+  const bar = document.getElementById('tl-wrap');
+  const over = (id, seg) => {
+    const e = document.getElementById(id);
+    e.addEventListener('pointermove', ev => {
+      if (!tip || !lastData || !animSeg || cuts.length < 2) return;
+      const r = e.getBoundingClientRect();
+      const s = Math.min(animSeg - 1, Math.max(0, seg(Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)))));
+      let n = 1;
+      while (n < cuts.length - 1 && cuts[n] <= s) n++;
+      tip.textContent = 'Layer ' + n + ' of ' + (cuts.length - 1) + ', Z ' + extArr[s * 6 + 4].toFixed(1) + ' mm';
+      tip.style.display = 'block';
+      const b = bar.getBoundingClientRect(), half = tip.offsetWidth / 2;
+      tip.style.left = Math.min(b.width - half, Math.max(half, ev.clientX - b.left)) + 'px';
+    });
+    e.addEventListener('pointerleave', () => { if (tip) tip.style.display = 'none'; });
+  };
+  over('spark', f => Math.floor(f * animSeg));
+  over('scrub', f => timeToSegIndex(lastData.segT, f * lastData.segT[lastData.segT.length - 1]));
 }
 
 let lastData = null;
@@ -1300,6 +1405,7 @@ let cuts = [0];   // extrude-segment indices at each spiral-turn boundary (+ the
 // to other subsystems.
 let loadOverlayEl = null, loadOverlayStageEl = null, loadOverlayFileEl = null;
 function showLoadOverlay(name) {
+  if (uxc) { uxc.reading('Reading the file', name); return; }
   if (!loadOverlayEl) {
     loadOverlayEl = document.createElement('div');
     loadOverlayEl.id = 'load-overlay';
@@ -1323,9 +1429,11 @@ function showLoadOverlay(name) {
   loadOverlayEl.style.display = 'flex';
 }
 function setLoadStage(text) {
+  if (uxc) { uxc.reading(text); return; }
   if (loadOverlayStageEl) loadOverlayStageEl.textContent = text;
 }
 function hideLoadOverlay() {
+  if (uxc) uxc.readDone();
   if (loadOverlayEl) loadOverlayEl.style.display = 'none';
 }
 // Yield to the browser and guarantee at least one paint has happened before
@@ -1356,33 +1464,54 @@ function loadYield() {
 
 // opts.bed      [x, y] bed size the file was made for; default: the selected printer
 // opts.stay     keep the current mode (a DANGER result must stay on its warning)
+// opts.generated  this app just made it: keep the user's view, and unless it
+//                 has to stay on a warning, let the print build itself up once
+// opts.estTime  the server's print time in seconds; it knows the printer's own
+//               limits, computeEstTime() only knows the Trident's
+let loadSeq = 0;
 async function load(name, text, opts) {
+  const mine = ++loadSeq;               // a newer file or result takes over at the next pause
   showLoadOverlay(name);
   try {
     // Cheap upfront count for the parse-stage label; a single split() is
     // negligible next to the per-line regex work parseGcode does below.
     const totalLines = text.split('\n').length;
-    setLoadStage(`Parsing G-code... (${totalLines.toLocaleString()} lines)`);
+    setLoadStage(`Reading the file (${totalLines.toLocaleString()} lines)`);
     await loadYield();
+    if (mine !== loadSeq) return;
     const bed = opts && opts.bed;
     fileBed = bed && bed[0] > 0 && bed[1] > 0 ? [bed[0] / 2, bed[1] / 2] : designBed();
     const parsed = parseGcode(text);      // heavy: O(lines)
+    if (!parsed.extrudeCount && !(opts && opts.generated)) {   // nothing to show; keep what is open
+      const say = name + ' has no printing moves in it, so it was not opened.';
+      if (window.UX && window.UX.toast) window.UX.toast(say); else alert(say);
+      return;
+    }
 
-    setLoadStage(`Analyzing supports... (${parsed.extrudeCount.toLocaleString()} segments)`);
+    setLoadStage('Looking for moves in mid-air');
     await loadYield();
+    if (mine !== loadSeq) return;
     const riskFlags = computeRiskFlags(parsed.ext, parsed.extrudeCount);   // heavy: O(segments)
     let riskyCount = 0;
     for (let i = 0; i < riskFlags.length; i++) riskyCount += riskFlags[i];
 
-    setLoadStage('Computing overhangs...');
+    setLoadStage('Looking for steep overhangs');
     await loadYield();
+    if (mine !== loadSeq) return;
     const overhang = computeOverhang(parsed.ext, parsed.extrudeCount);    // heavy: O(segments)
 
-    setLoadStage('Building view...');
+    setLoadStage('Drawing the print');
     await loadYield();
+    if (mine !== loadSeq) return;
     parsed.riskFlags = riskFlags;
     parsed.riskyCount = riskyCount;
     parsed.overhang = overhang;
+    if (opts && opts.estTime > 0) {
+      parsed.estTime = fmtTime(opts.estTime);
+      // The playback clock runs on the same estimate, or two times would be shown.
+      const total = parsed.segT[parsed.segT.length - 1];
+      if (total > 0) for (let i = 0; i < parsed.segT.length; i++) parsed.segT[i] *= opts.estTime / total;
+    }
     lastData = parsed;
     window.__lastData = lastData;          // automation/debug hook, same convention as __camera/__controls
     cuts = computeTurns(lastData);           // turn boundaries (used for banding + stepping)
@@ -1396,16 +1525,26 @@ async function load(name, text, opts) {
     // strip, the telemetry card and the has-timeline class by hand, which is
     // how they survived into Design mode -- two places setting them, only one
     // ever clearing them.
-    if (window.setAppMode && !(opts && opts.stay)) window.setAppMode('viewer');
-    syncCanvasChromeForMode();             // also covers designer.js being absent
-    stopPlay(); setProgress(1);            // start fully drawn
-    fitView();                             // frame the camera on the model
+    const made = !!(opts && opts.generated);
+    if (uxc) uxc.finish();
+    holdRender(() => {                     // one picture, not one per line below
+      if (window.setAppMode && !(opts && opts.stay)) window.setAppMode('viewer');
+      syncCanvasChromeForMode();           // also covers designer.js being absent
+      stopPlay(); setProgress(1);          // start fully drawn
+      if (viewerModeActive() && !(made && userView && modelInView())) fitView(true, made && viewFramed);
+      viewFramed = viewFramed || viewerModeActive();
+      fitOnShow = !viewerModeActive();     // a risky result stays in Design; frame it when it is looked at
+      if (uxc) uxc.loaded(name, lastData, made);
+      if (made && !opts.stay && viewerModeActive() && uxc && animSeg > 0) {
+        uxc.tween('build', { ms: 1500, weight: animSeg * 10, step: e => setProgress(e) });
+      }
+    });
     // Build the sparkline after layout settles (offsetWidth needs a rendered frame).
     requestAnimationFrame(() => { buildSparkline(lastData); drawSparkCursor(1); });
   } finally {
     // Always clears, success or failure -- a stuck overlay would be worse
     // than the freeze it replaces (looks like a hang forever, not just once).
-    hideLoadOverlay();
+    if (mine === loadSeq) hideLoadOverlay();
   }
 }
 
@@ -1501,7 +1640,9 @@ function setProgress(p, fromClock) {
   if (!fromClock) playT = (segT && segT.length) ? segT[Math.min(k, segT.length - 1)] : 0;
   document.getElementById('play').disabled = !(total > 0);
 
-  const z = (lastData ? lastData.minz : 0) + progress * ((lastData ? (lastData.maxz - lastData.minz) : 0));
+  // The nozzle's own height at the end of the last drawn move, not a share of
+  // the total: moves are not spread evenly over the height.
+  const z = extArr && k > 0 ? extArr[(k - 1) * 6 + 4] : (lastData ? lastData.minz : 0);
   let layerHtml = '';
   if (cuts && cuts.length > 1) {
     const tot = cuts.length - 1;
@@ -1537,7 +1678,7 @@ function updateTelemetry(k, z) {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   set('tm-speed', spd ? spd.toFixed(0) + ' mm/s' : '--');
   const flowWarn = flow > 17 ? ' !' : '';   // 17 mm^3/s ~ typical melt ceiling
-  set('tm-flow', flow ? flow.toFixed(1) + ' mm3/s' + flowWarn : '--');
+  set('tm-flow', flow ? flow.toFixed(1) + ' mm\u00b3/s' + flowWarn : '--');
   const tmFlowEl = document.getElementById('tm-flow');
   if (tmFlowEl) tmFlowEl.classList.toggle('state-danger', flow > 17);
   // Fan min/max are whole-print constants (actual M106 range in the loaded
@@ -1549,10 +1690,21 @@ function updateTelemetry(k, z) {
   set('tm-lh', lastData.meta.layerHeight != null ? lastData.meta.layerHeight.toFixed(2) + ' mm' : '--');
   set('tm-lw', lastData.meta.lineWidth != null ? lastData.meta.lineWidth.toFixed(2) + ' mm' : '--');
   set('tm-nz', lastData.meta.nozzle != null ? lastData.meta.nozzle.toFixed(2) + ' mm' : '--');
-  set('tm-temp', lastData.meta.nozzleTemp != null ? Math.round(lastData.meta.nozzleTemp) + ' C' : '--');
+  set('tm-temp', lastData.meta.nozzleTemp != null ? Math.round(lastData.meta.nozzleTemp) + ' \u00b0C' : '--');
 }
-function updatePlayBtn() { document.getElementById('play').textContent = playing ? '||' : '>'; }
-function stopPlay() { playing = false; updatePlayBtn(); }
+const PLAY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4 2.5v11l9-5.5z"/></svg>';
+const PAUSE_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>';
+let playShown = null;
+function updatePlayBtn() {
+  if (playShown === playing) return;
+  playShown = playing;
+  const b = document.getElementById('play');
+  b.innerHTML = playing ? PAUSE_ICON : PLAY_ICON;
+  b.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  b.title = playing ? 'Pause (space)' : 'Play (space)';
+}
+updatePlayBtn();
+function stopPlay() { playing = false; if (uxc) uxc.drop('build'); updatePlayBtn(); }
 let _lastT = 0;
 function playLoop(t) {
   if (!playing) return;
@@ -1592,16 +1744,12 @@ document.getElementById('scrub').addEventListener('input', e => {
 document.getElementById('speed').addEventListener('change', e => { speedMult = parseFloat(e.target.value); });
 
 // ---- per-layer (per-turn) stepping ----------------------------------------
-function nearestCut() {
-  const k = Math.round(progress * animSeg); let best = 0, bd = Infinity;
-  for (let i = 0; i < cuts.length; i++) { const dd = Math.abs(cuts[i] - k); if (dd < bd) { bd = dd; best = i; } }
-  return best;
-}
 function stepLayer(dir) {
   if (cuts.length < 2 || !animSeg) return;
   stopPlay();
-  let p = Math.max(0, Math.min(cuts.length - 1, nearestCut() + dir));
-  setProgress(cuts[p] / animSeg);
+  const k = Math.round(progress * animSeg);
+  const to = dir > 0 ? cuts.find(c => c > k) : cuts.filter(c => c < k).pop();
+  setProgress(to === undefined ? (dir > 0 ? 1 : 0) : to / animSeg);
 }
 window.stepLayer = stepLayer;   // automation hook
 
@@ -1643,7 +1791,11 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { stepLayer(-1); e.preventDefault(); }
   else if (e.key === 'Home') { setProgress(0); e.preventDefault(); }
   else if (e.key === 'End') { setProgress(1); e.preventDefault(); }
-  else if (e.key === ' ') { document.getElementById('play').click(); e.preventDefault(); }
+  else if (e.key === ' ') {
+    // On a focused button space presses that button, not Play.
+    if (e.target.closest && e.target.closest('button, a[href], summary, [role="button"], [role="radio"]')) return;
+    document.getElementById('play').click(); e.preventDefault();
+  }
 });
 
 // ---- file input -----------------------------------------------------------
@@ -1652,10 +1804,27 @@ document.getElementById('drop').addEventListener('click', () => fileInput.click(
 document.getElementById('drop').addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
 });
-fileInput.addEventListener('change', e => { const f = e.target.files[0]; if (f) f.text().then(t => load(f.name, t)); });
+let openSeq = 0;                        // two files in a row: the one asked for last is shown
+function openFile(f) {
+  const mine = ++openSeq;
+  if (/\.(stl|trident|json)$/i.test(f.name)) {   // a design or a model: the Import button's job
+    const input = document.getElementById('load-design-file'), dt = new DataTransfer();
+    if (window.setAppMode) window.setAppMode('design');
+    dt.items.add(f);
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change'));
+    return;
+  }
+  f.text().then(t => { if (mine === openSeq) load(f.name, t); });
+}
+fileInput.addEventListener('change', e => {
+  const f = e.target.files[0];
+  e.target.value = '';                  // or the same file, changed on disk, could not be opened again
+  if (f) openFile(f);
+});
 ['dragenter', 'dragover'].forEach(ev => window.addEventListener(ev, e => { e.preventDefault(); document.getElementById('drop').classList.add('hot'); }));
 ['dragleave', 'drop'].forEach(ev => window.addEventListener(ev, e => { e.preventDefault(); document.getElementById('drop').classList.remove('hot'); }));
-window.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) f.text().then(t => load(f.name, t)); });
+window.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) openFile(f); });
 
 // ---- toggles --------------------------------------------------------------
 document.getElementById('t-colormode').addEventListener('change', () => { if (lastData) { buildGeometry(lastData); setProgress(progress); } else { updateLegend(document.getElementById('t-colormode').value, null); } });
@@ -1666,7 +1835,11 @@ document.getElementById('t-risk').addEventListener('change', () => { if (lastDat
 document.getElementById('t-travel').addEventListener('change', e => { if (travelObj) { travelObj.visible = e.target.checked; render(); } });
 document.getElementById('t-bed').addEventListener('change', e => { bedGroup.visible = e.target.checked; render(); });
 document.getElementById('t-printer').addEventListener('change', e => { printerGroup.visible = e.target.checked; render(); });
-document.getElementById('fit-view').addEventListener('click', fitView);
+document.getElementById('fit-view').addEventListener('click', () => fitView());
+renderer.domElement.addEventListener('dblclick', () => {
+  if (measureOn || cageHover >= 0 || !controls.enabled) return;     // those clicks are for the tool
+  fitView();
+});
 window.addEventListener('keydown', e => {
   if (typingInField(e)) return;
   if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey) { fitView(); e.preventDefault(); }
@@ -1677,7 +1850,17 @@ document.getElementById('t-spin').addEventListener('change', e => { controls.aut
 // ---- on-demand rendering --------------------------------------------------
 // Render only when something changes (orbit, resize, load, toggle). Keeps the
 // page idle when nothing moves -- lighter on the GPU and lets screenshots settle.
+let renderHeld = 0, renderWanted = false;
+function holdRender(fn) {
+  renderHeld++;
+  try { fn(); } finally { renderHeld--; }
+  if (!renderHeld && renderWanted) render();
+}
+let drawCount = 0;
+window.__drawCount = () => drawCount;   // debug/test hook
 function render() {
+  if (renderHeld) { renderWanted = true; return; }
+  renderWanted = false;
   // Fade the bed plate when the camera is below the print surface so the
   // model stays visible when orbiting to a floor-up view. X-ray view also
   // dims the bed so the see-through toolpath reads clearly against it.
@@ -1687,6 +1870,7 @@ function render() {
     for (const m of window.__bedMats) m.opacity = op;
   }
   renderer.render(scene, camera);
+  drawCount++;
   // Measure tool's floating value tag is a DOM node, so it has to be
   // re-projected after every camera change. Read off `window` (same idiom as
   // __bedMats above) because render() runs once during module init, before the
@@ -1706,6 +1890,7 @@ function render() {
   if (window.__navCubeSync) window.__navCubeSync();
 }
 function resize() {
+  if (uxc) uxc.finish();
   const w = wrap.clientWidth, h = wrap.clientHeight;
   renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
   // Rebuild sparkline if data is loaded (canvas width may have changed).
@@ -1720,6 +1905,13 @@ function spinLoop() {
 }
 window.addEventListener('resize', resize); resize();
 render();
+if (uxc) {
+  const gl = renderer.getContext(), px = new Uint8Array(4);
+  uxc.attach({
+    hold(fn) { renderWanted = true; holdRender(fn); },
+    flush() { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
+  });
+}
 
 // Expose resize so the panel splitter can trigger a viewport recalculation
 // when the canvas area changes width (e.g. dragging the resizable splitter).
@@ -1733,6 +1925,16 @@ window.__viewFlags = function () {
     draftPresent: !!previewObj,
     draftLabel: previewLabel ? previewLabel.style.display : 'none'
   };
+};
+
+// Debug/test hook: the draft as drawn THIS frame, which may be on its way to
+// the final one that __previewState and the measure tool report.
+window.__draftShown = function () {
+  if (!previewObj) return null;
+  const a = shownArray(previewObj), n = a.length / 6;
+  let r = 0;
+  for (let i = 0; i < a.length; i += 3) r = Math.max(r, Math.hypot(a[i], a[i + 2]));
+  return { radius: r, segs: Math.min(n, previewObj.geometry.instanceCount), all: n, opacity: previewObj.material.opacity, fading: !!draftFading };
 };
 
 // Debug/test hook: bucket the loaded path's per-segment colours so automated
@@ -1788,7 +1990,77 @@ let previewBounds = null;
 // ``keepActiveCageDrag`` is passed by showPreview() (a REFRESH of the draft)
 // and never by clearPreview() (a teardown of it) -- see the hideShapeCage
 // call below for what it protects.
+let draftFading = null;      // the draft before this one, while it fades out
+let draftSeen = false;       // a draft has been on the plate before
+function dropLines(o) { scene.remove(o); o.geometry.dispose(); o.material.dispose(); }
+const shownArray = o => o.geometry.attributes.instanceStart.data.array;
+// The old draft point by point against the new one, or null when the walls do
+// not match. The solid base may differ (a wider vase has more base rings): its
+// lines are paired by how far along the base they are.
+function pairUp(old, positions, wallStart) {
+  const from = shownArray(old), was = old.userData.wallStart;
+  if (from.length === positions.length && was === wallStart) return from;
+  if (from.length - was !== positions.length - wallStart) return null;
+  const out = new Float32Array(positions);
+  out.set(from.subarray(was), wallStart);
+  const n = wallStart / 6, m = was / 6;
+  if (m) for (let i = 0; i < n; i++) {
+    const k = Math.floor(i / n * m) * 6;
+    for (let j = 0; j < 6; j++) out[i * 6 + j] = from[k + j];
+  }
+  return out;
+}
+function sameNumbers(a, b) {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+// Ease the picture from the old draft to the one just built. `old` is what was
+// on screen, possibly half way through the last change.
+function easeDraft(old, positions) {
+  const now = previewObj, g = now.geometry, m = now.material, sites = previewSiteObj;
+  const applied = uxc.takeApplied(), nSeg = positions.length / 6, full = m.opacity;
+  const first = !draftSeen;
+  draftSeen = true;
+  const settle = () => { if (sites) sites.visible = true; now.frustumCulled = true; };
+  if (uxc.pressed()) { if (old) dropLines(old); return; }     // a drag is followed directly
+  let ms = applied ? 420 : 220, step = null, end = settle, weight = nSeg;
+  const from = old && pairUp(old, positions, now.userData.wallStart);
+  if (from) {
+    const data = g.attributes.instanceStart.data, to = positions;
+    dropLines(old); old = null;
+    if (sameNumbers(from, to)) return;
+    step = e => {
+      const a = data.array;
+      if (e >= 1) a.set(to); else for (let i = 0; i < a.length; i++) a[i] = from[i] + (to[i] - from[i]) * e;
+      data.needsUpdate = true;
+    };
+  } else if (old || first || applied) {
+    const grow = first || applied;               // up from the plate, the way it prints
+    if (grow) ms = 560;
+    if (old) { draftFading = old; weight += shownArray(old).length / 6; }
+    const oldOp = old ? old.material.opacity : 0;
+    step = e => {
+      if (old) old.material.opacity = oldOp * (1 - e);
+      if (grow) g.instanceCount = e >= 1 ? nSeg : Math.ceil(nSeg * e); else m.opacity = full * e;
+    };
+    end = () => {
+      if (draftFading && draftFading === old) { dropLines(old); draftFading = null; }
+      m.opacity = full; g.instanceCount = nSeg;
+      settle();
+    };
+  }
+  if (!step) return;
+  now.frustumCulled = false;                     // its bounds are the final ones
+  if (sites) sites.visible = false;
+  uxc.tween('draft', { ms, weight, step, end });
+  // A new object gets framed, from the side the user looks from. A changed
+  // value never moves the camera.
+  if ((applied || (first && !userView)) && !viewerModeActive()) { fitView(false, applied && viewFramed); viewFramed = true; }
+}
+
 function disposePreviewObjects(keepActiveCageDrag) {
+  if (uxc) uxc.drop('draft');
   if (previewObj) {
     scene.remove(previewObj);
     previewObj.geometry.dispose();
@@ -1846,9 +2118,15 @@ function disposePreviewObjects(keepActiveCageDrag) {
   }
 }
 
-window.showPreview = function (positions) {
+// One picture per new draft: the steps in here each ask for a redraw, and the
+// old draft is still in the scene for some of them.
+window.showPreview = function (positions) { holdRender(() => showDraft(positions)); };
+function showDraft(positions) {
   // positions: Float32Array [x0,y0,z0, x1,y1,z1, ...]
   if (!positions || positions.length < 6) return;
+  if (uxc) uxc.drop('draft');
+  const oldDraft = uxc ? previewObj : null;      // taken over by easeDraft()
+  if (oldDraft) previewObj = null;
   disposePreviewObjects(true);   // a refresh must not cancel a cage drag
 
   // Measure tool's Design-mode source array, plus its bounds for
@@ -1950,7 +2228,7 @@ window.showPreview = function (positions) {
   }
 
   const g = new LineSegmentsGeometry();
-  g.setPositions(positions);
+  g.setPositions(uxc ? new Float32Array(positions) : positions);   // easing moves the copy, never the data
   g.setColors(cols);
   const mat = new LineMaterial({
     vertexColors: true,
@@ -1962,6 +2240,8 @@ window.showPreview = function (positions) {
   mat.resolution.set(wrap.clientWidth || 1, wrap.clientHeight || 1);
   previewObj = new LineSegments2(g, mat);
   previewObj.computeLineDistances();
+  const wall = window.__previewWallStart;
+  previewObj.userData.wallStart = wall > 0 && wall < positions.length ? wall : 0;
   scene.add(previewObj);
 
   // Site dots (loop-fabric hanging-loop markers), if the design has them.
@@ -2016,7 +2296,8 @@ window.showPreview = function (positions) {
   _rebuildMeshPreviewObj();
 
   render();
-};
+  if (uxc) easeDraft(oldDraft, positions);
+}
 
 window.clearPreview = function () {
   disposePreviewObjects();
@@ -2828,6 +3109,25 @@ function cageRebuildLines() {
   }
 }
 
+// Distance from the axis, in the direction of a handle, of the point under the
+// pointer. Null when the view looks along that plane.
+function cagePointerDist(e, mesh) {
+  const theta = mesh.userData.theta;
+  // Tangent = d/dtheta of the handle's world position (cos t, ., -sin t),
+  // i.e. (-sin t, ., -cos t) -- the world Z component carries the same
+  // negation as the placement in showShapeCage. It is the drag plane's normal,
+  // so the plane spans the radial direction and the vertical axis.
+  cageTangent.set(-Math.sin(theta), 0, -Math.cos(theta));
+  cageDragPlane.setFromNormalAndCoplanarPoint(cageTangent, mesh.position);
+  cageUpdatePointerNDC(e);
+  cageRaycaster.setFromCamera(cagePointerNDC, camera);
+  if (!cageRaycaster.ray.intersectPlane(cageDragPlane, cageDragPoint)) return null;
+  cageRadialDir.set(Math.cos(theta), 0, -Math.sin(theta));
+  return cageDragPoint.dot(cageRadialDir);
+}
+let cageGrab = null;
+let cageMissAt = null;               // an unmodified press on empty space
+
 function cageBindListeners() {
   if (cageListenersBound) return;
   cageListenersBound = true;
@@ -2860,15 +3160,12 @@ function cageBindListeners() {
     const addToSel = e.ctrlKey || e.metaKey || e.shiftKey;
 
     if (hit < 0) {
-      // Missed every handle. Plain click clears the selection; a modified
+      // Missed every handle. A plain click (not an orbit: see the pointerup
+      // below) clears the selection; a modified
       // click on empty space is a no-op (so a stray miss while multi-
       // selecting doesn't wipe the picks already made). Either way, do NOT
       // preventDefault -- let OrbitControls orbit normally.
-      if (!addToSel) {
-        cageSelection.clear();
-        cageRestyle();
-        render();
-      }
+      cageMissAt = addToSel ? null : [e.clientX, e.clientY];
       return;
     }
 
@@ -2899,11 +3196,27 @@ function cageBindListeners() {
     });
     cageDragAnchorScale = (cageScales && cageScales[s.i]) ? cageScales[s.i][s.j] : 1.0;
     cageActive = { i: s.i, j: s.j };
+    // Taken hold of beside its centre, the handle keeps that distance: a click
+    // must not move it. `live` once the pointer travelled more than a click does.
+    const grab = cagePointerDist(e, s.mesh);
+    cageGrab = {
+      x: e.clientX, y: e.clientY, live: false,
+      off: grab == null ? 0 : grab - cageBase[s.i][s.j] * cageDragAnchorScale
+    };
     window.__silDragActive = true;
     controls.enabled = false;
     canvas.style.cursor = 'grabbing';
     cageShowTag(hit);        // readout follows the grabbed handle from the press
     e.preventDefault();
+  });
+
+  canvas.addEventListener('pointerup', function (e) {
+    const at = cageMissAt;
+    cageMissAt = null;
+    if (!at || !cageSelection.size || Math.hypot(e.clientX - at[0], e.clientY - at[1]) > 4) return;
+    cageSelection.clear();
+    cageRestyle();
+    render();
   });
 
   // Hover tracking lives on the canvas (not window) -- only cursor-over-
@@ -2920,8 +3233,7 @@ function cageBindListeners() {
     // offset stays inspectable after the mouse comes up -- the red "edited"
     // dot says THAT it moved, this says by how much.
     if (cageHover >= 0) cageShowTag(cageHover); else cageHideTag();
-    canvas.style.cursor = (cageHover >= 0) ? 'pointer' : '';
-    cageSetHoverLock(cageHover >= 0);   // orbit is dead before the click lands
+    pointerLook();   // orbit is dead before the click lands
     render();
   });
 
@@ -2946,22 +3258,11 @@ function cageBindListeners() {
     if (!cageActive) return;
     const i = cageActive.i, j = cageActive.j;
     const mesh = cageSpheres[i * cageCols + j].mesh;
-    const theta = mesh.userData.theta;
-
-    // Tangent = d/dtheta of the handle's world position (cos t, ., -sin t),
-    // i.e. (-sin t, ., -cos t) -- the world Z component carries the same
-    // negation as the placement above. It is the drag plane's normal, so the
-    // plane spans the radial direction and the vertical axis.
-    cageTangent.set(-Math.sin(theta), 0, -Math.cos(theta));
-    cageDragPlane.setFromNormalAndCoplanarPoint(cageTangent, mesh.position);
-
-    cageUpdatePointerNDC(e);
-    cageRaycaster.setFromCamera(cagePointerNDC, camera);
-    const hit = cageRaycaster.ray.intersectPlane(cageDragPlane, cageDragPoint);
-    if (!hit) return;   // ray near-parallel to the plane -- ignore this move
-
-    cageRadialDir.set(Math.cos(theta), 0, -Math.sin(theta));
-    const dist = cageDragPoint.dot(cageRadialDir);
+    if (!cageGrab.live && Math.hypot(e.clientX - cageGrab.x, e.clientY - cageGrab.y) < 3) return;
+    cageGrab.live = true;
+    const at = cagePointerDist(e, mesh);
+    if (at == null) return;   // ray near-parallel to the plane -- ignore this move
+    const dist = at - cageGrab.off;
     const base = cageBase[i][j];
     const newScale = cageClamp(dist / base, 0.5, 1.5);
 
@@ -3162,6 +3463,7 @@ window.showShapeCage = function (data, onDrag) {
     cageSelection = new Set();
   }
   cageRestyle();   // so a reloaded design shows its edited points red immediately
+  pointerRepick();
   render();
 };
 
@@ -3279,8 +3581,7 @@ window.hideShapeCage = function () {
   // where the stored flat indices would otherwise point at other handles.
   window.__silDragActive = false;
   controls.enabled = true;
-  cageSetHoverLock(false);
-  renderer.domElement.style.cursor = measureOn ? 'crosshair' : '';
+  pointerLook();
   // Re-assert the real count: the sidebar buttons stay correct even with no
   // handles on screen, and getCageSelection() still resolves (cageCols is
   // left intact), so "Reset selected points" keeps working.
@@ -3568,6 +3869,30 @@ function zoneSetHoverLock(on) {
   controls.mouseButtons.LEFT = on ? null : ZONE_LEFT_BUTTON;
 }
 
+// Cursor and left button as the handles under the pointer want them: the cage
+// first, then a zone, and neither while the measure tool has the pointer.
+function pointerLook() {
+  const zone = zoneRingHover >= 0 || zoneBandHover >= 0;
+  controls.mouseButtons.LEFT = !measureOn && (cageHover >= 0 || zone) ? null : CAGE_LEFT_BUTTON;
+  renderer.domElement.style.cursor = measureOn ? 'crosshair'
+    : cageHover >= 0 ? 'pointer' : zoneCursorForHover();
+}
+
+// What lies under a pointer at rest after the handles were rebuilt, so the
+// highlight, the readout and the grab lock do not wait for the next move.
+let handlePointer = null;            // [clientX, clientY], or null when off the canvas
+function pointerRepick() {
+  if (!handlePointer || measureOn || cageActive || zoneRingActive >= 0) return;
+  const x = handlePointer[0], y = handlePointer[1];
+  cageHover = cagePickAt(x, y);
+  zoneRingHover = cageHover < 0 ? zoneRingPickAt(x, y) : -1;
+  zoneBandHover = cageHover < 0 && zoneRingHover < 0 ? zoneBandPickAt(x, y) : -1;
+  cageRestyle();
+  if (cageHover >= 0) cageShowTag(cageHover); else cageHideTag();
+  zoneRingSetHoverStyle();
+  pointerLook();
+}
+
 let zoneDragAnchor = null;
 function zoneRingRebuildPlane(anchor) {
   zoneDragNormal.set(camera.position.x - controls.target.x, 0,
@@ -3618,6 +3943,14 @@ function zoneEndDrag() {
 (function bindZoneRingListeners() {
   const canvas = renderer.domElement;
 
+  canvas.addEventListener('pointermove', function (e) {
+    handlePointer = e.buttons ? null : [e.clientX, e.clientY];
+  });
+  canvas.addEventListener('pointerup', function (e) {
+    handlePointer = e.pointerType === 'mouse' ? [e.clientX, e.clientY] : null;
+  });
+  canvas.addEventListener('pointerleave', function () { handlePointer = null; });
+
   canvas.addEventListener('pointerdown', function (e) {
     if (zoneRingActive >= 0) return;
     if (e.button !== 0) return;   // left only -- right-drag is orbit's pan, and a right-press
@@ -3655,7 +3988,7 @@ function zoneEndDrag() {
     zoneRaycaster.setFromCamera(zonePointerNDC, camera);
     let grabOffset = 0;
     if (zoneRaycaster.ray.intersectPlane(zoneDragPlane, zoneDragPoint) && window.__zoneTFromWorldY) {
-      grabOffset = window.__zoneTFromWorldY(zoneDragPoint.y) - grabBasis;
+      grabOffset = window.__zoneTFromWorldY(zoneDragPoint.y, true) - grabBasis;
     }
 
     zoneDragRevert = {
@@ -3728,7 +4061,7 @@ function zoneEndDrag() {
     zoneRaycaster.setFromCamera(zonePointerNDC, camera);
     if (!zoneRaycaster.ray.intersectPlane(zoneDragPlane, zoneDragPoint)) return;   // ray near-parallel -- ignore
 
-    const t = window.__zoneTFromWorldY(zoneDragPoint.y) - zoneDragGrabOffset;
+    const t = window.__zoneTFromWorldY(zoneDragPoint.y, true) - zoneDragGrabOffset;
     const result = window.__zoneRingDrag(ring.zoneIdx, ring.edge, t, zoneDragSlide);
     if (!result) return;
 
@@ -3751,16 +4084,16 @@ function zoneEndDrag() {
   });
 
   // Escape mid-drag reverts to the pre-drag t_lo/t_hi (hi first, then lo --
-  // both are the ORIGINAL valid pre-drag values, so restoring hi first
-  // always leaves enough span for lo's own restore to fit under the
-  // minimum-span clamp). Mirrors the cage's own Escape-reverts-a-drag
-  // behaviour exactly.
+  // both are the ORIGINAL valid pre-drag values), then hi once more: a band
+  // slid up has its lo above the old hi, so the first hi was stopped there.
+  // Mirrors the cage's own Escape-reverts-a-drag behaviour exactly.
   window.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') return;
     if (measureOn) return;              // Esc belongs to the measure tool while it is open
     if (zoneRingActive < 0 || !zoneDragRevert || !window.__zoneRingDrag) return;
     window.__zoneRingDrag(zoneDragRevert.zoneIdx, 'hi', zoneDragRevert.t_hi, false);
     window.__zoneRingDrag(zoneDragRevert.zoneIdx, 'lo', zoneDragRevert.t_lo, false);
+    window.__zoneRingDrag(zoneDragRevert.zoneIdx, 'hi', zoneDragRevert.t_hi, false);
     zoneEndDrag();
   });
 })();
@@ -3813,7 +4146,7 @@ function zoneLabelBeginEdit(label) {
     if (settled) return;   // Enter settles directly; the blur it triggers must not settle twice
     settled = true;
     if (zoneLabelEditingEl === el) zoneLabelEditingEl = null;
-    if (commit) {
+    if (commit && inp.value !== mm.toFixed(2)) {     // untouched: the box shows a rounded number
       const v = parseFloat(inp.value);
       // Reject, never clamp, anything that isn't a real finite number --
       // the same rule the modal row's own From/To (mm) inputs already
@@ -4078,6 +4411,7 @@ window.showZoneRings = function (zonesList) {
   }
   zoneRingSetHoverStyle();
   zoneLabelsRebuild();
+  pointerRepick();
   render();
 };
 
@@ -4111,6 +4445,7 @@ window.__zoneRingsMoveZone = function (zoneIdx, tLo, tHi) {
 };
 
 window.hideZoneRings = function () {
+  const had = !!zoneRingGroup;     // runs after every draft; nothing to hide, nothing to redraw
   if (zoneRingGroup) {
     zoneRings.forEach(function (r) { r.line.geometry.dispose(); r.line.material.dispose(); });
     scene.remove(zoneRingGroup);
@@ -4119,13 +4454,17 @@ window.hideZoneRings = function () {
   zoneRings = [];
   zoneRingHover = -1;
   zoneBandHover = -1;
+  if (zoneRingActive >= 0) controls.enabled = true;   // hidden under a live drag: give the view back
   zoneRingActive = -1;
   zoneDragBody = false;
   window.__zoneRingDragActive = false;
   zoneSetHoverLock(false);
   zoneLabels = [];
   if (zoneLabelHost) zoneLabelHost.innerHTML = '';
-  render();
+  if (had) {
+    pointerLook();
+    render();
+  }
 };
 
 // Test/debug hook, mirroring window.__cageDebug's shape and purpose.
@@ -5058,7 +5397,12 @@ function measureSetOn(on) {
   measureOn = on;
   document.getElementById('tool-measure').setAttribute('aria-pressed', on ? 'true' : 'false');
   document.getElementById('measure-card').style.display = on ? '' : 'none';
-  renderer.domElement.style.cursor = on ? 'crosshair' : '';
+  if (on) {              // no handle keeps the highlight or the left button
+    cageHover = zoneRingHover = zoneBandHover = -1;
+    cageRestyle();
+    zoneRingSetHoverStyle();
+  }
+  pointerLook();
   if (on) {
     // The measure tool owns the canvas's pointer from here (the cage's own
     // hover and pointerdown handlers both bail out while it is on), so a cage
@@ -5183,7 +5527,9 @@ function syncCanvasChromeForMode() {
     // returning to the viewer resumes where the scrub was rather than showing
     // a marker-less path until the next scrub.
     if (lastData) setProgress(progress);
+    if (fitOnShow && lastData) { fitOnShow = false; if (!userView) fitView(true, viewFramed); viewFramed = true; }
   } else {
+    if (uxc) uxc.finish('build');
     // A running playback would undo every line above on its next frame, and
     // it has no business animating a canvas that is showing the design.
     stopPlay();
@@ -5907,7 +6253,6 @@ for (const axis of TRIAD_AXES) {
 
 let navHoverIdx = -1;
 let navLastView = null;
-let navAnimHandle = 0;
 
 const navRaycaster = new THREE.Raycaster();
 const navNDC = new THREE.Vector2();
@@ -5956,32 +6301,14 @@ function navSyncCamera() {
 }
 window.__navCubeSync = navSyncCamera;
 
-// Animates the MAIN camera to an orthogonal view along `dir`, preserving the
+// Moves the MAIN camera to an orthogonal view along `dir`, preserving the
 // current distance from controls.target (so zoom level survives a view
 // snap). `instant` skips the animation -- used by the automation hook below
 // so tests don't have to wait out a tween -- and reduced-motion users get
 // the same instant jump for the real click path.
 function navAnimateTo(toPos, instant) {
-  cancelAnimationFrame(navAnimHandle);
-  const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  if (instant || reduced) {
-    camera.position.copy(toPos);
-    controls.update();
-    render();
-    return;
-  }
-  const fromPos = camera.position.clone();
-  const DUR = 350;
-  const t0 = performance.now();
-  function step(now) {
-    const p = Math.min(1, (now - t0) / DUR);
-    const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;   // ease-in-out quad
-    camera.position.lerpVectors(fromPos, toPos, e);
-    controls.update();
-    render();
-    if (p < 1) navAnimHandle = requestAnimationFrame(step);
-  }
-  navAnimHandle = requestAnimationFrame(step);
+  cameraTo(toPos, controls.target.clone(), instant);
+  userView = true;                                // a named view was asked for: keep it
 }
 
 function navGoToFace(idx, instant) {
@@ -6028,6 +6355,7 @@ const NAV_DRAG_K = 0.008;        // rad of camera rotation per px of pointer mov
 // NAV_EPS sidesteps for the Top/Bottom face snap above.
 function navOrbitBy(dx, dy) {
   const sph = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  userView = true;
   sph.theta -= dx * NAV_DRAG_K;
   sph.phi = Math.max(0.02, Math.min(Math.PI - 0.02, sph.phi - dy * NAV_DRAG_K));
   camera.position.setFromSpherical(sph).add(controls.target);
@@ -6047,7 +6375,6 @@ navCanvas.addEventListener('pointerdown', function (e) {
   navDragMoved = false;
   navDragStartX = navDragLastX = e.clientX;
   navDragStartY = navDragLastY = e.clientY;
-  cancelAnimationFrame(navAnimHandle);
   // A press is a request for a specific orientation, same as a face-snap
   // click -- auto-spin has to yield for the same reason given in the
   // comment inside navGoToFace above, so it does not fight the drag.

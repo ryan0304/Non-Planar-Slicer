@@ -92,6 +92,10 @@ class GcodeWriter:
     _temp_clamp_events: int = 0
     # Wall points raised by paths.floor_z() (set by the generators).
     z_floor_events: int = 0
+    # Wall points paths.settle_wall() printed at another height than asked, and
+    # the largest difference in mm.
+    z_settle_events: int = 0
+    z_settle_worst: float = 0.0
     # Those layer-height clamps that are only a wall's flat lead-out turn
     # closing up, not a fault worth raising in the report.
     lh_design_clamps: int = 0

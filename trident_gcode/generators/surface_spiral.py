@@ -26,8 +26,8 @@ import math
 
 from ..gcode import GcodeWriter
 from ..surface import HeightField
-from .base_fill import (blend_layer_z, brim_outer_radius, crowding_flow,
-                        layered_base_and_brim)
+from .base_fill import (base_travel_index, blend_layer_z, brim_outer_radius,
+                        crowding_flow, layered_base_and_brim, travel_over)
 
 # Paving styles understood by base_fill.layered_base_and_brim().
 BASE_STYLES = ("spiral", "concentric")
@@ -346,9 +346,12 @@ def build_surface_spiral(
         writer.unretract()
         writer.comment(
             f"solid base ({base_layers} layers) + brim ({brim_loops} loops)")
-        for (bx, by, k), bz, crowd in zip(
+        hop = base_travel_index(base_layers, brim_loops, base_points_per_turn)
+        for i, ((bx, by, k), bz, crowd) in enumerate(zip(
                 base_seq, blend_layer_z(base_seq, first_layer_z, lh),
-                crowding_flow(_disk_radius, base_seq)):
+                crowding_flow(_disk_radius, base_seq))):
+            if i == hop:
+                travel_over(writer, cx + bx, cy + by, bz, travel_z_clearance)
             first = (k == 0)
             writer.extrude_to(
                 cx + bx, cy + by, bz,

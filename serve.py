@@ -606,6 +606,27 @@ def _num(body, key, default, lo, hi, *, kind=float, reject_nonpositive=False):
     return value
 
 
+def _given(body, key, default, kind=float):
+    """A number that may be left out, but not sent as null."""
+    if key in body and body[key] is None:
+        raise ValueError("%s must be a number" % key)
+    return _num(body, key, default, None, None, kind=kind)
+
+
+def _num_or_zero(body, key, kind):
+    """A number where absent, null, "" and other empty values mean 0."""
+    return _num({key: body.get(key) or 0}, key, 0, None, None, kind=kind)
+
+
+def _pattern_name(body):
+    """The texture name, or None. A list here used to be answered with
+    Python's own "unhashable type" text."""
+    name = body.get("pattern") or None
+    if name is not None and not isinstance(name, str):
+        raise ValueError("pattern must be a texture name")
+    return name
+
+
 def _dim(body, key, default):
     """A radius/height: positive, at least SIZE_FLOOR_MM, no upper clamp."""
     value = _num(body, key, default, None, None, reject_nonpositive=True)
@@ -729,8 +750,8 @@ def _parse_point_mask(raw) -> MaskSpec | None:
         return None
     return MaskSpec(
         channel=channel if channel in MASK_CHANNEL_NAMES else "none",
-        scale_u=max(0.5, min(float(raw.get("scale_u", 8.0)), 40.0)),
-        scale_v=max(0.5, min(float(raw.get("scale_v", 6.0)), 40.0)),
+        scale_u=max(0.5, min(_given(raw, "scale_u", 8.0), 40.0)),
+        scale_v=max(0.5, min(_given(raw, "scale_v", 6.0), 40.0)),
         invert=bool(raw.get("invert", False)),
         image=cleaned_image,
     )
@@ -739,11 +760,11 @@ def _parse_point_mask(raw) -> MaskSpec | None:
 def _parse_point_protection(raw) -> ProtectionSpec | None:
     if not isinstance(raw, dict):
         return None
-    pb = max(0.0, min(float(raw.get("protect_bottom", 0.0)), 1.0))
-    pt = max(0.0, min(float(raw.get("protect_top", 0.0)), 1.0))
+    pb = max(0.0, min(_given(raw, "protect_bottom", 0.0), 1.0))
+    pt = max(0.0, min(_given(raw, "protect_top", 0.0), 1.0))
     if pb <= 0.0 and pt <= 0.0:
         return None
-    fo = max(0.005, min(float(raw.get("falloff", 0.08)), 0.5))
+    fo = max(0.005, min(_given(raw, "falloff", 0.08), 0.5))
     return ProtectionSpec(protect_bottom=pb, protect_top=pt, falloff=fo)
 
 
@@ -801,7 +822,7 @@ def _parse_point_ffd(raw, z_limit=None) -> FFDSpec | None:
         cleaned.append(out_row)
     if not any_nonzero:
         return None
-    strength = max(0.0, min(float(raw.get("strength", 1.0)), 2.0))
+    strength = max(0.0, min(_given(raw, "strength", 1.0), 2.0))
     if z_limit is not None and strength > 0.0:
         # |dz * strength| may not exceed the machine's z_amp_max; dx/dy keep
         # the FFD_MAX_MM range.
@@ -815,13 +836,13 @@ def _parse_point_ffd(raw, z_limit=None) -> FFDSpec | None:
 def _parse_point_smooth(raw) -> SmoothSpec | None:
     if not isinstance(raw, dict):
         return None
-    iterations = int(raw.get("iterations", 0) or 0)
+    iterations = _num_or_zero(raw, "iterations", int)
     if iterations <= 0:
         return None
     iterations = max(1, min(iterations, 12))
-    theta_amt = max(0.0, min(float(raw.get("theta_amount", 0.5)), 1.0))
-    t_amt = max(0.0, min(float(raw.get("t_amount", 0.5)), 1.0))
-    strength = max(0.0, min(float(raw.get("strength", 1.0)), 2.0))
+    theta_amt = max(0.0, min(_given(raw, "theta_amount", 0.5), 1.0))
+    t_amt = max(0.0, min(_given(raw, "t_amount", 0.5), 1.0))
+    strength = max(0.0, min(_given(raw, "strength", 1.0), 2.0))
     return SmoothSpec(iterations=iterations, theta_amount=theta_amt,
                        t_amount=t_amt, strength=strength)
 
@@ -829,11 +850,11 @@ def _parse_point_smooth(raw) -> SmoothSpec | None:
 def _parse_point_radial_push(raw) -> RadialPushSpec | None:
     if not isinstance(raw, dict):
         return None
-    amp = float(raw.get("amp_mm", 0.0) or 0.0)
+    amp = _num_or_zero(raw, "amp_mm", float)
     if amp == 0.0:
         return None
     amp = max(-5.0, min(amp, 5.0))
-    strength = max(0.0, min(float(raw.get("strength", 1.0)), 2.0))
+    strength = max(0.0, min(_given(raw, "strength", 1.0), 2.0))
     return RadialPushSpec(amp_mm=amp, strength=strength)
 
 
@@ -1004,12 +1025,13 @@ def _parse_hybrid_params(body, height):
     checked against orca_slice.py's own allow-list (imported, not
     duplicated) so the two can never drift apart.
     """
-    raw_height = float(body.get("hybrid_base_height", 0) or 0)
+    raw_height = _num_or_zero(body, "hybrid_base_height", float)
     hybrid_base_height = max(0.0, min(raw_height, height))
     if hybrid_base_height <= 0.0:
         return None
-    wall_count = max(1, min(int(body.get("hybrid_wall_count", 3) or 3), 8))
-    infill_density = max(0.0, min(float(body.get("hybrid_infill_density", 0.15) or 0.0), 1.0))
+    wall_count = max(1, min(_num_or_zero(body, "hybrid_wall_count", int) or 3, 8))
+    infill_density = 0.15 if "hybrid_infill_density" not in body else max(
+        0.0, min(_num_or_zero(body, "hybrid_infill_density", float), 1.0))
     infill_pattern = str(body.get("hybrid_infill_pattern") or "grid")
     if infill_pattern not in _ALLOWED_INFILL_PATTERNS:
         raise ValueError(
@@ -1409,7 +1431,8 @@ def _loop_fabric_wall_point_estimate(profile, loop_spec, base_z, wall_height,
     under-count a design the real build would generate more points for.
     """
     from trident_gcode.generators.loop_fabric import (
-        _CUFF_HOOK_MM, _INTERLOCK_MM, _MIN_ROW_MM, _SEGS_PER_STITCH)
+        _CUFF_HOOK_MM, _INTERLOCK_MM, _MIN_ROW_MM, max_moves_per_row,
+        rows_must_follow, strand_height)
 
     stitches = max(4, loop_spec.loops_per_turn)
     row_mm = max(_MIN_ROW_MM, loop_spec.row_mm)
@@ -1430,7 +1453,10 @@ def _loop_fabric_wall_point_estimate(profile, loop_spec, base_z, wall_height,
         if (wave_amp > 0.0 and profile.has_probe
                 and loop_h + 2.0 * wave_amp > z_cap):
             wave_amp = max(0.0, (z_cap - loop_h) / 2.0)
-    strand_h = min(max(profile.nozzle_diameter, 0.3), 0.6)
+    strand_h = strand_height(profile)
+    follow = rows_must_follow(loop_h, row_mm, wave_amp, strand_h)
+    if follow:
+        wave_amp = 0.0      # it starts from a flat row: count from there
     cuff_hook = min(_CUFF_HOOK_MM, 0.4 * loop_h)
     wall_top = base_z + wall_height
     if mode == "spike":
@@ -1438,8 +1464,8 @@ def _loop_fabric_wall_point_estimate(profile, loop_spec, base_z, wall_height,
     else:
         line0 = base_z + loop_h - cuff_hook + wave_amp
     n_rows = max(1, int((wall_top - line0) / row_mm) + 1)
-    segs = 13 if mode == "spike" else _SEGS_PER_STITCH
-    return n_rows * stitches * segs + 2 * points_per_turn
+    return (n_rows * max_moves_per_row(mode, stitches, max(1, loop_spec.waves), follow)
+            + 2 * points_per_turn)
 
 
 def _parse_overhang_fan(body):
@@ -1860,7 +1886,7 @@ def _parse_loop_spec(body, profile, radius: float | None = None) -> LoopSpec | N
     floor_row = min(LOOP_MIN_MM, cap_row)
     floor_up = min(LOOP_MIN_MM, cap)
     per_turn = _num(body, "loop_per_turn", 0, None, None, kind=int)
-    spacing_mm = float(body.get("loop_spacing_mm", 0) or 0)
+    spacing_mm = _num_or_zero(body, "loop_spacing_mm", float)
     if spacing_mm > 0 and radius:
         per_turn = int(round(2.0 * math.pi * radius / max(spacing_mm, 1.0)))
     if per_turn <= 0:
@@ -1874,25 +1900,25 @@ def _parse_loop_spec(body, profile, radius: float | None = None) -> LoopSpec | N
         stitch_mode = "dip"
     return LoopSpec(
         stitch_mode=stitch_mode,
-        lean_deg=max(0.0, min(float(body.get("loop_lean", 20.0)), 45.0)),
-        coast_mm=max(0.0, min(float(body.get("loop_coast", 0.8)), 6.0)),
-        tip_retract_mm=max(0.0, min(float(body.get("loop_retract", 0.0)), 2.0)),
+        lean_deg=max(0.0, min(_given(body, "loop_lean", 20.0), 45.0)),
+        coast_mm=max(0.0, min(_given(body, "loop_coast", 0.8), 6.0)),
+        tip_retract_mm=max(0.0, min(_given(body, "loop_retract", 0.0), 2.0)),
         loops_per_turn=per_turn,
-        turn_stride=max(1, int(body.get("loop_turn_stride", 1))),
+        turn_stride=max(1, _given(body, "loop_turn_stride", 1, int)),
         align=align,
-        jitter=max(0.0, min(float(body.get("loop_jitter", 0.5)), 1.0)),
-        row_mm=max(floor_row, min(float(body.get("loop_row", 2.5)), cap_row)),
-        up_mm=max(floor_up, min(float(body.get("loop_up", 3.5)), cap)),
-        out_mm=max(0.0, min(float(body.get("loop_out", 0.5)), 5.0)),
-        rejoin_mm=max(0.5, min(float(body.get("loop_rejoin", 2.0)), 6.0)),
-        dwell_ms=max(0, min(int(body.get("loop_dwell", 0)), 2000)),
-        flow=max(0.5, min(float(body.get("loop_flow", 1.2)), 2.5)),
-        speed_mm_s=max(5.0, min(float(body.get("loop_speed", 10.0)), 30.0)),
-        cuff_turns=max(1, min(int(body.get("loop_cuff", 3)), 10)),
-        wave_amp=max(0.0, min(float(body.get("loop_wave_amp", 0.0)), 3.0)),
-        waves=max(1, min(int(body.get("loop_waves", 12)), 40)),
-        fade_in=max(0.0, min(float(body.get("loop_fade_in", 0.10)), 0.5)),
-        fade_out=max(0.0, min(float(body.get("loop_fade_out", 0.0)), 0.5)),
+        jitter=max(0.0, min(_given(body, "loop_jitter", 0.5), 1.0)),
+        row_mm=max(floor_row, min(_given(body, "loop_row", 2.5), cap_row)),
+        up_mm=max(floor_up, min(_given(body, "loop_up", 3.5), cap)),
+        out_mm=max(0.0, min(_given(body, "loop_out", 0.5), 5.0)),
+        rejoin_mm=max(0.5, min(_given(body, "loop_rejoin", 2.0), 6.0)),
+        dwell_ms=max(0, min(_given(body, "loop_dwell", 0, int), 2000)),
+        flow=max(0.5, min(_given(body, "loop_flow", 1.2), 2.5)),
+        speed_mm_s=max(5.0, min(_given(body, "loop_speed", 10.0), 30.0)),
+        cuff_turns=max(1, min(_given(body, "loop_cuff", 3, int), 10)),
+        wave_amp=max(0.0, min(_given(body, "loop_wave_amp", 0.0), 3.0)),
+        waves=max(1, min(_given(body, "loop_waves", 12, int), 40)),
+        fade_in=max(0.0, min(_given(body, "loop_fade_in", 0.10), 0.5)),
+        fade_out=max(0.0, min(_given(body, "loop_fade_out", 0.0), 0.5)),
     )
 
 
@@ -1924,6 +1950,14 @@ def _writer_issues(writer, body):
             "under it - the printed shape differs from the one requested "
             "(reduce amplitude, wave twist or point-edit height)."
             % writer.z_floor_events)
+    if writer.z_settle_events:
+        out.append(
+            "%d wall points were printed up to %.1f mm higher or lower than "
+            "asked: twist, lean, the silhouette, a pattern or point edits move "
+            "the wall sideways, and its waves would have run into the turn "
+            "below. The waves can come out lower and less regular than in the draft "
+            "(reduce the sideways movement, the wave height or the number of "
+            "waves)." % (writer.z_settle_events, writer.z_settle_worst))
     clamped = writer.layer_height_clamp_events - writer.lh_design_clamps
     if clamped:
         out.append(
@@ -1999,8 +2033,10 @@ _ISSUE_RULES = (
     ("extrusion cross-section", _SEVERITY_WARN, None),
     # -- writer findings (_writer_issues) ------------------------------------
     ("wall points were raised", _SEVERITY_WARN, "amp-curve"),
+    ("waves would have run into the turn", _SEVERITY_WARN, "amp-curve"),
     ("local layer height clamped", _SEVERITY_WARN, "amp-curve"),
     ("local line width clamped", _SEVERITY_WARN, None),
+    ("loop wave: the rows follow", _SEVERITY_WARN, "d-loop-waveamp"),
     # -- issues_extra: scope notes, advisories, honesty labels ---------------
     ("GUESS, NOT PRINT-TESTED", _SEVERITY_NOTE, None),
     ("Probe-slope check passed", _SEVERITY_NOTE, None),
@@ -2109,7 +2145,7 @@ def generate_design(body):
         spine_offset = lambda t: (t * spine_mm * _sc, t * spine_mm * _ss)
 
     # Radial surface texture (probe-safe: displaces radius, never Z).
-    pattern = body.get("pattern") or None
+    pattern = _pattern_name(body)
     pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
@@ -2313,7 +2349,7 @@ def generate_design(body):
     loop_spec = _parse_loop_spec(body, profile, radius=radius)
     overhang_flow_k = _num(body, "overhang_flow_k", 0.0, 0.0, 1.0)
     fan_overhang_min, fan_overhang_max = _parse_overhang_fan(body)
-    fan_off_layers = max(0, min(int(body.get("fan_off_layers", 0) or 0), 50))
+    fan_off_layers = max(0, min(_num_or_zero(body, "fan_off_layers", int), 50))
 
     # Hybrid planar base (real walls + infill, sliced by OrcaSlicer as an
     # external subprocess) + this app's own non-planar spiral above it.
@@ -2818,6 +2854,8 @@ def generate_design(body):
     for note in zone_notes:
         issues_extra.append("zone override: " + note)
     issues_extra.extend(_writer_issues(writer, body))
+    if loop_spec is not None:
+        issues_extra.extend(report.get("notes", []))
     if loop_spec is not None and str(body.get("loop_align", "")) == "jitter":
         issues_extra.append(
             "loop align 'jitter' is not implemented and was ignored - the rows "
@@ -2999,7 +3037,7 @@ def _mesh_cache_get(session, mesh_id):
     useful: a mesh_id is the md5 of the STL bytes, so guessing one means
     already having the file.
     """
-    if not mesh_id:
+    if not mesh_id or not isinstance(mesh_id, str):
         return None
     key = _mesh_session_key(session)
     with _mesh_cache_lock:
@@ -3213,11 +3251,11 @@ def generate_surface_design(body):
     filament = body.get("filament", None)
 
     surface_amp = _num(body, "surface_amp", 5.0, None, None)
-    surface_wavelength = float(body.get("surface_wavelength", 20.0))
+    surface_wavelength = _given(body, "surface_wavelength", 20.0)
     surface_shells = _num(body, "surface_shells", 1, 1, 20, kind=int)
     # radius: no upper clamp -- same reasoning as generate_design's radius.
     radius = _dim(body, "radius", 32.0)
-    surface_scale = max(0.01, min(float(body.get("surface_scale", 1.0)), 100.0))
+    surface_scale = max(0.01, min(_given(body, "surface_scale", 1.0), 100.0))
 
     profile = _get_profile(body)
 
@@ -3304,7 +3342,7 @@ def generate_surface_design(body):
     # Spiral sampling pitch. Now client-settable (it was fixed at 0.4), but
     # still server-clamped: too fine a resolution is a point-count blowup,
     # which _check_surface_budget below is what actually bounds.
-    resolution = max(0.1, min(float(body.get("resolution", 0.4) or 0.4), 2.0))
+    resolution = max(0.1, min(_num_or_zero(body, "resolution", float) or 0.4, 2.0))
     _check_surface_budget(radius, lw, resolution, surface_shells)
 
     # Adhesion package. Conformal shells used to start as a bare spiral on
@@ -3319,11 +3357,11 @@ def generate_surface_design(body):
     # mirror or tighten to for these two fields specifically. Left at their
     # own existing sane ceiling rather than invented-to-match a control this
     # mode's requests never actually go through.
-    surf_base_layers = int(body.get("base_layers", 0))
+    surf_base_layers = _given(body, "base_layers", 0, int)
     if str(body.get("bottom", "solid")) == "open":
         surf_base_layers = 0
     surf_base_layers = max(0, min(surf_base_layers, 10))
-    surf_brim = max(0, min(int(body.get("brim", 0)), 20))
+    surf_brim = max(0, min(_given(body, "brim", 0, int), 20))
     surf_base_style = str(body.get("base_style", "spiral"))
     if surf_base_style not in ("spiral", "concentric"):
         surf_base_style = "spiral"
@@ -3333,7 +3371,7 @@ def generate_surface_design(body):
     else:
         surf_squish = _num(body, "squish", 1.0, 0.5, 1.0)
     surf_spacing = _num(body, "first_layer_spacing_factor", 1.0, 0.8, 1.5)
-    surf_first_flow = max(0.5, min(float(body.get("first_layer_flow", 1.0)), 2.0))
+    surf_first_flow = max(0.5, min(_given(body, "first_layer_flow", 1.0), 2.0))
 
     writer = GcodeWriter(**writer_kwargs)
 
@@ -3512,7 +3550,7 @@ def generate_mesh_texture_design(body):
                        PRINT_SPEED_MIN, PRINT_SPEED_MAX, reject_nonpositive=True)
 
     # Radial surface texture (probe-safe: displaces radius, never Z).
-    pattern = body.get("pattern") or None
+    pattern = _pattern_name(body)
     pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
@@ -3716,7 +3754,7 @@ def generate_mesh_texture_design(body):
     loop_spec = _parse_loop_spec(body, profile, radius=mesh_radius)
     overhang_flow_k = _num(body, "overhang_flow_k", 0.0, 0.0, 1.0)
     fan_overhang_min, fan_overhang_max = _parse_overhang_fan(body)
-    fan_off_layers = max(0, min(int(body.get("fan_off_layers", 0) or 0), 50))
+    fan_off_layers = max(0, min(_num_or_zero(body, "fan_off_layers", int), 50))
 
     report = build_profile_spiral(
         writer, contours, heights,
@@ -3832,7 +3870,7 @@ def generate_mesh_texture_design(body):
     _mesh_dropped = []
     if str(body.get("base_style", "spiral")) == "concentric" and base_layers > 0:
         _mesh_dropped.append("concentric base style (the spiral disk was used)")
-    if int(body.get("skirt", 0) or 0) > 0:
+    if _num_or_zero(body, "skirt", int) > 0:
         _mesh_dropped.append("the skirt")
     if _mesh_dropped:
         issues_extra.append(
@@ -3869,7 +3907,7 @@ def generate_mesh_texture_design(body):
     # base and no explanation ("the planar base is missing") -- the viewer
     # now hides these controls once any mesh is loaded (refreshShapeRows), so
     # this is defense in depth for a request built any other way.
-    if float(body.get("hybrid_base_height", 0) or 0) > 0:
+    if _num_or_zero(body, "hybrid_base_height", float) > 0:
         issues_extra.append(
             "a hybrid planar base only applies to the parametric wall (not "
             "Texture the whole model) - ignored for this design.")
@@ -3952,7 +3990,7 @@ def _export_contours_mesh_texture(body):
     points_per_turn = _num(body, "points_per_turn", 240,
                            POINTS_PER_TURN_MIN, None, kind=int)
 
-    pattern = body.get("pattern") or None
+    pattern = _pattern_name(body)
     pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
@@ -4044,7 +4082,7 @@ def _export_contours_parametric(body):
 
     cage = _parse_cage(body.get("cage"))
 
-    pattern = body.get("pattern") or None
+    pattern = _pattern_name(body)
     pattern_amp = _num(body, "pattern_amp", 1.0, 0.0, 4.0)
     pattern_waves = _num(body, "pattern_waves", 12,
                          PATTERN_WAVES_MIN, PATTERN_WAVES_MAX, kind=int)
@@ -4816,6 +4854,14 @@ class Handler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=REPO_ROOT, **kwargs)
+
+    def handle_one_request(self):
+        # A visitor who leaves before the answer is written is normal, not a
+        # server error: drop the connection without a traceback.
+        try:
+            super().handle_one_request()
+        except ConnectionError:
+            self.close_connection = True
 
     def log_message(self, fmt, *args):
         # Keep console quiet-ish and ASCII-safe.

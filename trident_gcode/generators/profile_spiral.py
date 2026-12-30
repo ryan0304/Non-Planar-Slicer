@@ -19,9 +19,10 @@ from ..blobs import LoopSpec, compute_loop_sites
 from ..gcode import GcodeWriter
 from ..paths import (_R_PATTERNS, _fade_envelope, _MAX_AMP_STEP, R_PATTERN_NAMES,
                     cage_scale, radius_speed_scale, ZoneOverride, zone_weight,
-                    zone_twist_integral, floor_z)
+                    zone_twist_integral, floor_z, settle_wall)
 from ..profile_stack import Contour, contour_normals, interpolate_contours
-from .base_fill import layered_base_and_brim, brim_outer_radius, blend_layer_z, crowding_flow
+from .base_fill import (layered_base_and_brim, brim_outer_radius, blend_layer_z,
+                        crowding_flow, base_travel_index, travel_over)
 from .continuous_spiral import emit_loop, _overhang_fan, _fan_on_threshold
 
 # "Spiral" z_hop_type: a small in-place helical rise instead of an instant
@@ -418,7 +419,11 @@ def build_profile_spiral(
         lw_base = (writer.line_width * cb_w_base
                   if cb_w_base is not None else None)
         base_flow = crowding_flow(radius_fn, base_seq)
-        for (bx, by, k), bz, crowd in zip(base_seq, base_zs, base_flow):
+        hop = base_travel_index(base_layers, brim_loops, n)
+        for i, ((bx, by, k), bz, crowd) in enumerate(
+                zip(base_seq, base_zs, base_flow)):
+            if i == hop:
+                travel_over(writer, cx + bx, cy + by, bz, travel_z_clearance)
             first_disk = (k == 0)
             writer.extrude_to(
                 cx + bx, cy + by, bz,
@@ -449,6 +454,9 @@ def build_profile_spiral(
     _zvals: list[float] = []
     _radii: list[float] = []
     _noms: list[float] = []     # unmodulated Z, for the floor's lead-out case
+    _raws: list[float] = []     # Z as asked, before the floor
+    _bases: list[float] = []    # the same without the waves
+    _wall: list[tuple] = []     # (x, y, t, speed scale) of every step
     floored = 0
     max_wall_z = 0.0
 
@@ -469,6 +477,8 @@ def build_profile_spiral(
     # texture is active (relatively expensive but needed for accuracy).
     _cached_normals: dict[int, list[tuple[float, float]]] = {}
 
+    # First where every point goes, then the floor, then the G-code: whether a
+    # turn meets the one below can only be told from the whole wall.
     for i in range(n_contours):
         for j in range(n):
             step_idx = i * n + j
@@ -638,6 +648,7 @@ def build_profile_spiral(
                 z_base = heights[i]
 
             z = wall_off + z_base
+            _bases.append(z)
             if z_override is None:
                 z_nom = z
             elif i_next != i:
@@ -670,6 +681,8 @@ def build_profile_spiral(
             else:
                 _amps.append(0.0)
 
+            _raws.append(z)
+
             # ---- floor: never into plastic already printed ----------------
             below = _zvals[step_idx - n] if step_idx >= n else None
             nom_gap = z_nom - _noms[step_idx - n] if step_idx >= n else None
@@ -678,10 +691,31 @@ def build_profile_spiral(
             if z_floored != z:
                 z = z_floored
                 floored += 1
-                writer.z_floor_events += 1
             _noms.append(z_nom)
             _zvals.append(z)
             _radii.append(cur_r)
+            _wall.append((px, py, t, speed_scale))
+
+    # The turn below has moved sideways? Then the plastic under a point is not
+    # the point one turn down.
+    settled = settle_wall(
+        [w[0] for w in _wall], [w[1] for w in _wall], _raws, _zvals, n, lh,
+        writer.line_width, surface_z=wall_off, bed_z=writer.min_print_z,
+        closing=_noms, asked=_bases)
+    if settled is not None:
+        if settled.anew:
+            floored = 0
+        _zvals = settled.zs
+        writer.z_settle_events += settled.moved
+        writer.z_settle_worst = max(writer.z_settle_worst, settled.worst)
+    writer.z_floor_events += floored
+
+    for i in range(n_contours):
+        for j in range(n):
+            step_idx = i * n + j
+            px, py, t, speed_scale = _wall[step_idx]
+            z = _zvals[step_idx]
+            cur_r = _radii[step_idx]
             max_wall_z = max(max_wall_z, z)
 
             # ---- gap-aware layer height ------------------------------------
@@ -692,7 +726,8 @@ def build_profile_spiral(
                 oh_flow = 1.0
             else:
                 if step_idx >= n:
-                    gap = z - _zvals[step_idx - n]
+                    gap = (z - _zvals[step_idx - n] if settled is None
+                           else settled.gaps[step_idx])
                     dr = cur_r - _radii[step_idx - n]
                     vgap = max(gap, 0.01)
                     tilt = math.atan2(dr, vgap)
@@ -735,7 +770,7 @@ def build_profile_spiral(
             # The flat lead-out turn closes the gap to zero by design; a
             # clamp caused by that alone is not a finding worth reporting.
             by_design = (step_idx >= n and i == n_contours - 1
-                         and abs(gap - (z_nom - _noms[step_idx - n])) < 1e-6)
+                         and abs(gap - (_noms[step_idx] - _noms[step_idx - n])) < 1e-6)
             writer.extrude_to(x_bed, y_bed, z, speed=speed,
                               clamp_by_design=by_design,
                               layer_height_override=gap, flow_override=flow * oh_flow,
@@ -773,6 +808,7 @@ def build_profile_spiral(
         "layer_height_clamp_events": writer.layer_height_clamp_events,
         "width_clamp_events": writer.width_clamp_events,
         "z_floor_events": floored,
+        "z_settle_events": settled.moved if settled is not None else 0,
         "loop_count": len(loop_sites),
         "bounds": writer.bounds,
     }

@@ -315,9 +315,8 @@ class App:
         self.c.wait("document.getElementById('printer-combo-label').textContent.length > 2",
                     20, "the printer list")
         if fresh:
-            self.c.wait("document.getElementById('guide-modal').style.display !== 'none'",
-                        10, "the first-visit guide")
-            self.c.click("#guide-modal-close")
+            self.c.wait("!!document.getElementById('ux-scratch')", 10, "the first-visit welcome")
+            self.c.click("#ux-scratch")
         return self
 
     def mode(self, name):
@@ -636,7 +635,7 @@ def group_nowebgl(base):
         T.check(re.search(r"webgl|3d (view|preview)[^.]*(not|unavailable|cannot)", text, re.I),
                 "designer without WebGL tells the visitor what is wrong",
                 "nothing on the page mentions it; errors: %s" % c.errors[:2])
-        c.click("#guide-modal-close")
+        c.click("#ux-scratch")
         app = App(c, base)
         app.set(d_height=12)
         cls, status = app.generate()
@@ -1416,7 +1415,7 @@ def group_suite(base):
     names = []
     for src in re.findall(r'<script[^>]+src="([\w.]+)"', page):
         js = http(base + "/viewer/" + src)[2].decode("utf-8", "replace")
-        names += re.findall(r"^\s*Smoke\.group\('(\w+)'", js, re.M)
+        names += re.findall(r"^\s*Smoke\.group\('([\w-]+)'", js, re.M)
     if not T.check(len(names) >= 2 and len(set(names)) == len(names),
                    "dev_smoke.html lists its groups", names):
         return
@@ -1512,7 +1511,7 @@ def main():
         if srv:
             out = srv.output()
             T.check("Traceback" not in out, "no server error behind any page",
-                    out[max(0, out.find("Traceback")):][:600])
+                    sorted(set(re.findall(r"^\w+(?:Error|Exception)\b.*", out, re.M)))[:6] or out[-600:])
     finally:
         if c:
             c.close()

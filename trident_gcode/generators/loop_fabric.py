@@ -42,6 +42,42 @@ _INTERLOCK_MM = 0.3       # loop must clear the row pitch by at least this much
 # the line, so only (loop_h - row_mm) is an excursion and it can interlock in
 # any clearance at all.
 _MIN_DIP_CLEARANCE_MM = _MIN_ROW_MM + _INTERLOCK_MM
+# Following rows only: largest step of the row line's wave phase in one move,
+# so that a straight move does not cut the corner through the row below.
+_WAVE_STEP_RAD = 0.4
+
+
+def strand_height(profile) -> float:
+    """Strands are round-ish beads about a nozzle diameter tall."""
+    return min(max(profile.nozzle_diameter, 0.3), 0.6)
+
+
+def rows_must_follow(loop_h: float, row_mm: float, wave_amp: float,
+                     strand_h: float) -> bool:
+    """True when waved rows may not cross (opposite phase on alternate rows).
+
+    A stitch reaches loop_h - row_mm into the row below; where two crossing
+    rows meet crest over trough the waves add 2 * wave_amp to that, which on a
+    machine with a high z_amp_max drove the nozzle 3 mm into printed fabric.
+    Rows may cross only while the waves add no more than half a strand, or the
+    total stays at the depth row 0 may already hook into the cuff, give or take
+    half a strand. That is a limit of the process, not of a machine; z_amp_max
+    is applied separately and on top.
+    """
+    half = 0.5 * strand_h + 1e-9
+    return (2.0 * wave_amp > half
+            and loop_h - row_mm + 2.0 * wave_amp > _CUFF_HOOK_MM + half)
+
+
+def max_moves_per_row(mode: str, stitches: int, n_waves: int,
+                      follow: bool) -> int:
+    """Upper bound of the moves one fabric row is written with."""
+    moves = stitches * (13 if mode == "spike" else _SEGS_PER_STITCH)
+    if follow:
+        # Splitting adds at most one move per _WAVE_STEP_RAD of angle travelled;
+        # a stitch doubles back, but over less than twice its own arc.
+        moves += math.ceil(2.0 * 2.0 * math.pi * n_waves / _WAVE_STEP_RAD)
+    return moves
 
 
 def build_loop_fabric(
@@ -189,9 +225,12 @@ def build_loop_fabric(
 
     # Strand extrusion: fabric strands are round-ish beads about a nozzle
     # diameter tall — decoupled from the row pitch (which is several mm).
-    strand_h = min(max(profile.nozzle_diameter, 0.3), 0.6)
+    strand_h = strand_height(profile)
     writer.layer_height = strand_h
 
+    for name in ("row_mm", "up_mm", "wave_amp"):
+        if not math.isfinite(getattr(spec, name)):
+            raise ValueError(f"loop {name} must be a finite number")
     stitches = max(4, spec.loops_per_turn)
     row_mm = max(_MIN_ROW_MM, spec.row_mm)
     mode = spec.stitch_mode if spec.stitch_mode in ("dip", "spike") else "dip"
@@ -241,8 +280,8 @@ def build_loop_fabric(
             wave_amp = max(0.0, (z_cap - loop_h) / 2.0)
             z_clamped = True
     n_waves = max(1, spec.waves)
-    cuff_hook = min(_CUFF_HOOK_MM, 0.4 * loop_h)
     cuff_turns = max(1, spec.cuff_turns)
+    follow = rows_must_follow(loop_h, row_mm, wave_amp, strand_h)
     stagger = spec.align != "column"
 
     intensity = 1.0 if seam_style == "fillet" else 0.0
@@ -299,6 +338,11 @@ def build_loop_fabric(
     # instead, literally substituted in below: a no-op at base_z=0.0 since
     # that is only ever paired with resume=False.
     cuff_top = base_z if resume else (z0 + cuff_turns * cuff_lh)
+    # Row 0 hooks into the cuff, but never below the first layer's own height:
+    # over a low cuff the stitches would be pressed into the plate. A planar
+    # base is solid down there, so only a very thin one limits the hook.
+    lowest = max(0.25 * strand_h, 0.5 * z0) if resume else z0
+    cuff_hook = max(0.0, min(_CUFF_HOOK_MM, 0.4 * loop_h, cuff_top - lowest))
     # Available vertical span for rows: the wall's own top (base_z + height,
     # ABSOLUTE) minus line0 -- not bare `height`, which is only the WALL's
     # local span once base_z is nonzero and would otherwise make n_rows
@@ -319,6 +363,39 @@ def build_loop_fabric(
         n_rows = max(1, int((wall_top - line0) / row_mm) + 1)
         top_z = (line0 + (n_rows - 1) * row_mm
                  + 3.0 * strand_h + wave_amp)
+
+    # Row line per row: centre height and wave amplitude. Crossing rows all have
+    # the full amplitude, opposite phase on alternate rows.
+    if follow:
+        # Neighbouring rows wave in phase, so the wave adds nothing to how deep
+        # a stitch reaches. It grows a little per row from the flat cuff up, the
+        # row rising by the same amount: a trough then is no deeper than without
+        # a wave, and a crest still reaches the row below (half the interlock).
+        # On a slope the nozzle's own width reaches into the row below, so the
+        # line may rise at most half a strand over one nozzle width.
+        r_min = min(_radius(2.0 * math.pi * k / 240, base_z + height * j / 16.0)
+                    for k in range(240) for j in range(17))
+        slope = 0.5 * strand_h / max(profile.nozzle_diameter, strand_h)
+        full = min(wave_amp, slope * max(r_min, 0.0) / n_waves)
+        first = 0.0 if mode == "spike" else 0.25 * cuff_hook
+        grow = 0.25 * (loop_h - row_mm)
+        flat0 = line0 - wave_amp
+        row_c, row_a = [], []
+        while True:
+            a = min(full, first + len(row_c) * grow)
+            c = flat0 + len(row_c) * row_mm + a
+            if row_c and c > wall_top:
+                break
+            row_c.append(c)
+            row_a.append(a)
+        n_rows = len(row_c)
+        wave_amp = row_a[-1]
+        top_z = row_c[-1] + wave_amp + (
+            max(loop_h, row_mm + 2.0 * strand_h) if mode == "spike"
+            else 3.0 * strand_h)
+    else:
+        row_c = [line0 + r * row_mm for r in range(n_rows)]
+        row_a = [wave_amp] * n_rows
 
     # ---- safety ----------------------------------------------------------------
     max_r = 0.0
@@ -415,19 +492,43 @@ def build_loop_fabric(
         # cuff all the way around and the top row ends level. The nozzle
         # climbs row_mm in a short seam strand between rows (the first
         # extrusion of each row connects from the previous row's end).
-        lz = line0 + row * row_mm
+        lz = row_c[row]
         if wave_amp > 0.0:
             # Alternate rows wave in opposite phase so crossing wavy rows
-            # meet at the nodes (zigzag weave).
-            lz += wave_amp * math.sin(n_waves * th + math.pi * (row % 2))
+            # meet at the nodes (zigzag weave) -- unless that would drive the
+            # nozzle into the row below, see rows_must_follow().
+            lz += row_a[row] * math.sin(
+                n_waves * th + (0.0 if follow else math.pi * (row % 2)))
         return lz
 
+    # Following rows: (angle, row, height over the row line, radius offset) of
+    # the last point, to split the next move so it follows the wave.
+    at = [None]
+
+    def _follow(row: int, th: float, rel: float, r_extra: float,
+                flow: float | None, **kw) -> None:
+        if at[0] is not None:
+            th0, row0, rel0, extra0 = at[0]
+            if row != row0:
+                th0 -= two_pi        # the row before ended one turn on
+            steps = math.ceil(n_waves * abs(th - th0) / _WAVE_STEP_RAD)
+            for i in range(1, steps):
+                f = i / steps
+                t = th0 + (th - th0) * f
+                z0_ = _line_z(row0, 0, 0.0, t)
+                lz = z0_ + (_line_z(row, 0, 0.0, t) - z0_) * f
+                _emit(t, lz, lz + rel0 + (rel - rel0) * f,
+                      extra0 + (r_extra - extra0) * f, flow, **kw)
+        lz = _line_z(row, 0, 0.0, th)
+        _emit(th, lz, lz + rel, r_extra, flow, **kw)
+        at[0] = (th, row, rel, r_extra)
+
     def _emit(th: float, line_z: float, z: float, r_extra: float,
-              flow: float | None = None) -> None:
+              flow: float | None = None, **kw) -> None:
         r = _radius(th, line_z) + r_extra
         writer.extrude_to(cx + r * math.cos(th), cy + r * math.sin(th), z,
                           speed=spec.speed_mm_s,
-                          flow_override=spec.flow if flow is None else flow)
+                          flow_override=spec.flow if flow is None else flow, **kw)
 
     for row in range(n_rows):
         phase = 0.5 * dtheta if (stagger and row % 2 == 1) else 0.0
@@ -445,7 +546,7 @@ def build_loop_fabric(
                 # z = height above the local row line.
                 H = loop_h
                 lean = min(max(spec.lean_deg, 0.0), 45.0)
-                r_here = _radius(stitch_theta0, line0 + row * row_mm)
+                r_here = _radius(stitch_theta0, row_c[row])
                 stitch_len = max(dtheta * r_here, 1e-6)
                 # Forward advance of the rise (leaning arch toward the print
                 # direction so the strand is partially self-supporting).
@@ -504,7 +605,10 @@ def build_loop_fabric(
                             else None
                     else:
                         seg_flow = None
-                    _emit(th, lz, lz + z, radial_extra, flow=seg_flow)
+                    if follow:
+                        _follow(row, th, z, radial_extra, seg_flow)
+                    else:
+                        _emit(th, lz, lz + z, radial_extra, flow=seg_flow)
                     if j == 5:
                         # -- crown pause: the standing strand hardens as a
                         # tie. Optional retract kills melt pressure during
@@ -520,14 +624,20 @@ def build_loop_fabric(
                     u = land_u + (1.0 - land_u) * j / 3.0
                     th = stitch_theta0 + dtheta * u
                     lz = _line_z(row, k, u, th)
-                    _emit(th, lz, lz, 0.0)
+                    if follow:
+                        _follow(row, th, 0.0, 0.0, None)
+                    else:
+                        _emit(th, lz, lz, 0.0)
             else:
                 for j in range(1, _SEGS_PER_STITCH + 1):
                     u = j / _SEGS_PER_STITCH
                     bell = (1.0 - math.cos(two_pi * u)) / 2.0     # 0..1..0
                     th = stitch_theta0 + dtheta * (u - _LOOP_Q * math.sin(two_pi * u))
                     lz = _line_z(row, k, u, th)
-                    _emit(th, lz, lz - loop_h * bell, spec.out_mm * bell)
+                    if follow:
+                        _follow(row, th, -loop_h * bell, spec.out_mm * bell, None)
+                    else:
+                        _emit(th, lz, lz - loop_h * bell, spec.out_mm * bell)
         writer.comment(f"row {row + 1}/{n_rows}")
 
     # Closing rim ("bind-off"): plain rings that finish the top edge cleanly.
@@ -535,13 +645,24 @@ def build_loop_fabric(
     # welds the standing spike tips exactly like another row would; a second
     # ring stacks on it for a solid edge. Dip mode: rings stack directly on
     # the last row line.
-    last_line = line0 + (n_rows - 1) * row_mm
+    last_line = row_c[-1]
     rim0 = last_line + (row_mm if mode == "spike" else strand_h)
     writer.comment("closing rim (2 turns)")
     for turn in range(2):
         rz = rim0 + turn * strand_h
         for i in range(1, points_per_turn + 1):
             th = two_pi * i / points_per_turn + seam_theta
+            if follow:
+                # Both rings ride the last row's wave: a level ring would cut
+                # through its crests and hang over its troughs.
+                if turn == 0 and i == 1:
+                    # The last row ended one turn (and half a stitch) on.
+                    at[0] = (at[0][0] - two_pi,) + at[0][1:]
+                _follow(n_rows - 1, th, rz - last_line, 0.0, None,
+                        layer_height_override=strand_h)
+                if i == points_per_turn:
+                    at[0] = (at[0][0] - two_pi,) + at[0][1:]
+                continue
             if wave_amp > 0.0 and mode == "spike" and turn == 0:
                 # First rim ring follows the last row's wave so it stays in
                 # contact with the (wavy) spike tips all the way around.
@@ -559,7 +680,19 @@ def build_loop_fabric(
     writer.footer()
 
     segs = 13 if mode == "spike" else _SEGS_PER_STITCH
+    asked = max(0.0, spec.wave_amp)
+    notes = []
+    if follow:
+        note = ("loop wave: the rows follow each other's wave instead of "
+                "crossing it - crossing rows would push the nozzle deep into "
+                "the row below at this wave height.")
+        if wave_amp < asked - 0.005:
+            note += (" The wave was also reduced from %.2f to %.2f mm (Z "
+                     "clearance, steepness, or too few rows to build it up)."
+                     % (asked, wave_amp))
+        notes.append(note)
     return {
+        "notes": notes,
         "points": cuff_pts + n_rows * stitches * segs + 2 * points_per_turn,
         "stitch_mode": mode,
         "fabric_rows": n_rows,

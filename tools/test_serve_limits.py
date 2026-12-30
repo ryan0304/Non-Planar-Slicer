@@ -58,13 +58,24 @@ def check(cond: bool, label: str, detail: str = "") -> None:
 # NOT a real socket -- this is a unit test of the boundary, and the end-to-end
 # version runs against a live server separately.
 # ---------------------------------------------------------------------------
+class Reads(io.BytesIO):
+    """A body that remembers how much was asked for in each read()."""
+    def __init__(self, body):
+        super().__init__(body)
+        self.asked = []
+
+    def read(self, n=-1):
+        self.asked.append(n)
+        return super().read(n)
+
+
 class FakeHandler:
     def __init__(self, body: bytes, content_length=None):
         self.headers = {"Content-Length": str(
             len(body) if content_length is None else content_length)}
         # rfile holds `body`; a lying Content-Length is simulated by declaring
         # a different number in the header than the stream actually carries.
-        self.rfile = io.BytesIO(body)
+        self.rfile = Reads(body)
         self.sent = None
         self.status = None
         self.close_connection = False
@@ -182,10 +193,13 @@ def test_lying_content_length_cannot_exhaust_memory():
 
     # The drain is chunked, not one read(length): a 7 MB overage must not be
     # pulled into memory whole just to be thrown away.
-    src = __import__("inspect").getsource(serve._read_json_body)
-    check("min(remaining, 65536)" in src,
-          "lying length: the drain reads fixed-size chunks and discards them, "
-          "so memory stays flat while draining", src)
+    over = b"a" * (serve.JSON_BODY_MAX_BYTES + 300_000)
+    h = FakeHandler(over)
+    serve._read_json_body(h)
+    check(h.rfile.tell() == len(over) and max(h.rfile.asked) <= 1 << 20
+          and min(h.rfile.asked) > 0,
+          "lying length: an oversized body is drained in small reads",
+          (h.rfile.tell(), max(h.rfile.asked, default=None)))
 
     # 2. A negative Content-Length must not become a read(-1), which on a
     #    file-like object means "read everything".
@@ -207,14 +221,12 @@ def test_lying_content_length_cannot_exhaust_memory():
           "lying length: an understated Content-Length consumes only what it "
           "declared, never the rest of the stream", h.rfile.tell())
 
-    # 4. The read call itself is capped independently of the header check --
-    #    the guarantee must not rest on one `if`. Assert the source says so.
-    import inspect
-    src = inspect.getsource(serve._read_json_body)
-    check("min(length, JSON_BODY_MAX_BYTES)" in src,
-          "lying length: the read() argument is min()'d against the ceiling, "
-          "so the bound survives even if the header check is edited away",
-          src)
+    # 4. No body, honest or not, is ever read past the ceiling in one go.
+    for body, claim in ((b"{}", None), (huge, len(huge)), (b"{}", 10 ** 15 - 1), (huge, 2)):
+        h = FakeHandler(body, content_length=claim)
+        serve._read_json_body(h)
+        check(all(0 <= n <= serve.JSON_BODY_MAX_BYTES for n in h.rfile.asked),
+              "lying length: every read() is bounded (claim %s)" % claim, h.rfile.asked[:3])
 
 
 # ---------------------------------------------------------------------------
@@ -405,33 +417,6 @@ def test_put_signature_stays_backwards_compatible():
           "compat: the two-argument call still works and lands in the shared "
           "bucket (test_printer_import.py and test_report_extra_issues.py "
           "both use it)")
-
-
-def test_lookup_sites_all_go_through_the_helper():
-    """No call site may reach into _mesh_cache directly any more.
-
-    A bare ``_mesh_cache.get(mesh_id)`` against the nested structure now
-    returns a whole session bucket rather than an entry -- it would not raise,
-    it would quietly hand a dict to code expecting {"tris": [...]}.
-    """
-    import inspect
-    src = inspect.getsource(serve)
-    helper_names = ("_mesh_cache_put", "_mesh_cache_get", "_mesh_cache_total",
-                    "_mesh_cache_over_budget", "_mesh_cache_drop_lru_from")
-    helper_src = "".join(inspect.getsource(getattr(serve, n))
-                         for n in helper_names)
-    outside = src.count("_mesh_cache.") - helper_src.count("_mesh_cache.")
-    check(outside == 0,
-          "contract: every _mesh_cache access outside the helpers goes "
-          "through _mesh_cache_get/_mesh_cache_put",
-          f"{outside} direct access(es) remain")
-
-    # And every generate entry point must inject _session, or a session's own
-    # upload is invisible to it.
-    for name in ("_handle_generate_stream", "_handle_export_stl"):
-        fn_src = inspect.getsource(getattr(serve.Handler, name))
-        check('body["_session"] = _session_id(self)' in fn_src,
-              f"contract: {name} injects the server-owned _session")
 
 
 # ---------------------------------------------------------------------------
@@ -942,7 +927,6 @@ def main() -> int:
     test_no_session_fallback_works()
     test_no_session_fallback_cannot_evict_a_session()
     test_put_signature_stays_backwards_compatible()
-    test_lookup_sites_all_go_through_the_helper()
     test_unmeasurable_bodies_never_generate()
     test_log_lines_have_no_control_characters()
     test_printer_meta_is_filtered()

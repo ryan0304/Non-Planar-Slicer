@@ -613,7 +613,7 @@
   });
 
   // ---------------------------------------------------------------- undo
-  Smoke.group('history', 'Undo, edit log and the outdated badge', 26, async t => {
+  Smoke.group('history', 'Undo, edit log and the outdated badge', 27, async t => {
     const w = t.w, hist = () => w.__hist(), radius = () => t.body().radius;
     w.__histEndRun();
     const n0 = hist().undo;
@@ -636,8 +636,11 @@
     t.eq('Ctrl+Z undoes the height only', [t.body().height, radius()], [60, 28]);
     t.key('y', t.d.body, { ctrlKey: true });
     t.eq('Ctrl+Y brings it back', t.body().height, 42);
+    t.key('z', t.$('param-search-input'), { ctrlKey: true });
+    t.eq('Ctrl+Z inside a text field is left to the field', t.body().height, 42);
     t.key('z', t.$('d-height'), { ctrlKey: true });
-    t.eq('Ctrl+Z inside a field is left to the field', t.body().height, 42);
+    t.eq('...but a number that is finished has only the one undo', t.body().height, 60);
+    t.key('y', t.$('d-height'), { ctrlKey: true });
     t.click('undo-btn');
     t.set('d-lh', 0.25);
     t.ok('a new edit after undo drops the redo', t.$('redo-btn').disabled && hist().redo === 0, hist().redo);
@@ -793,6 +796,8 @@
       w.setAppMode('design');
       t.q('.step-item[data-step="generate"]').click();
       const row = rows().find(r => r.querySelector('.gen-issue-text').textContent === text);
+      // only this press may count, not a highlight left over from an earlier one
+      t.d.querySelectorAll('.param-search-hit').forEach(h => h.classList.remove('param-search-hit'));
       row.querySelector('.gen-issue-jump').click();
       const el = t.$(id);
       const lit = await t.until(() => { return [...t.d.querySelectorAll('.param-search-hit')].some(h => h === el || h.contains(el)); }, 1500);
@@ -821,7 +826,7 @@
   });
 
   // ---------------------------------------------------------------- guide
-  Smoke.group('guide', 'How-to guide', 17, async t => {
+  Smoke.group('guide', 'How-to guide', 16, async t => {
     const w = t.w, open = () => t.shown('guide-modal');
     const slides = [...t.d.querySelectorAll('#guide-modal .guide-slide')];
     const now = () => slides.filter(s => s.style.display !== 'none').map(s => slides.indexOf(s)).join();
@@ -842,20 +847,27 @@
     t.eq('the last slide says Done', t.$('guide-next').textContent.trim(), 'Done');
     t.click('guide-next');
     t.ok('...and Done closes it', !open(), 'open');
-    t.ok('every guide slide has an illustration', slides.length > 0 && slides.every(s => s.querySelector('.guide-fig')), slides.length);
-    const figs = [...t.d.querySelectorAll('#guide-modal .guide-fig[data-frames]')];
-    const shots = f => [...f.querySelectorAll('img.guide-shot')];
-    t.ok('every recorded figure built the frames it declares', figs.length >= 5 && figs.every(f => +f.dataset.count >= 2 && shots(f).length === +f.dataset.count), figs.map(f => f.dataset.count + '/' + shots(f).length).join());
-    t.ok('every recorded figure lights a contiguous run of frames from the first', figs.every(f => /^1*0*$/.test(shots(f).map(i => i.classList.contains('gf-on') ? 1 : 0).join(''))), 'gap');
-    const all = figs.flatMap(shots);
-    await t.need('the guide pictures', () => all.every(i => i.complete), 20000);
-    t.ok('every guide frame is captured at the same pixel size', all.length >= 20 && new Set(all.map(i => i.naturalWidth + 'x' + i.naturalHeight)).size === 1 && all[0].naturalWidth > 0, [...new Set(all.map(i => i.naturalWidth + 'x' + i.naturalHeight))].join());
+    // The recorded screenshots are gone; each page points at the real control instead.
+    const bad = [];
+    for (let i = 0; i < slides.length; i++) {
+      t.click('guide-btn');
+      for (let k = 0; k < i; k++) t.click('guide-next');
+      const b = slides[i].querySelector('.guide-show');
+      const step = b && w.UX.tourSteps().find(s => s.id === b.dataset.tour);
+      if (!step || !step.el || !t.onScreen(b)) { bad.push(i); continue; }
+      b.click();
+      if (open() || !t.d.getElementById('ux-tour') || w.localStorage.getItem('trident-tour-step') !== step.id) bad.push(i + ' did not start there');
+      t.key('Escape', t.d.activeElement);
+    }
+    t.ok('every guide page can show its subject on the real interface', slides.length > 0 && bad.length === 0, bad.join('; '));
+    t.eq('the guide holds no recorded screenshots that can go out of date', t.d.querySelectorAll('#guide-modal img').length, 0);
+    t.ok('the first page still says: real printer, dry-run first', /real printer.*dry-run first/i.test(slides[0].textContent), slides[0].textContent);
     const b = t.$('guide-btn');
     t.ok('the guide trigger reads as words and keeps an accessible name', /how to use/i.test(b.textContent) && !!(b.getAttribute('aria-label') || '').trim(), b.textContent.trim());
-    // Rule: open by itself for a first visit, or one reloaded before the guide was closed.
+    // Rule: welcome (ux_start.js) a first visit, or one reloaded before it was closed.
     const auto = w.__guideShouldAutoOpen;        // (seen, has design, pending, top level)
-    t.eq('the guide opens on a true first visit', auto(false, false, false, true), true);
-    t.eq('the guide reopens after a first visit reloaded before closing it', auto(false, true, true, true), true);
+    t.eq('the welcome opens on a true first visit', auto(false, false, false, true), true);
+    t.eq('the welcome reopens after a first visit reloaded before closing it', auto(false, true, true, true), true);
     t.eq('(must not fire) not for a returning user, a seen guide, or a framed page', [auto(false, true, false, true), auto(true, false, true, true), auto(false, false, false, false)], [false, false, false]);
   });
 

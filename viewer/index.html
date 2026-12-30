@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
   <meta http-equiv="Cache-Control" content="no-store" />
   <title>Trident Non-Planar Designer &amp; Slicer</title>
   <link rel="icon" type="image/svg+xml"
@@ -14,6 +14,9 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap"
     rel="stylesheet">
   <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="ux_start.css">
+  <link rel="stylesheet" href="ux_controls.css">
+  <link rel="stylesheet" href="ux_canvas.css">
 </head>
 
 <body>
@@ -187,6 +190,12 @@
                       <option value="square">square</option>
                     </select>
                   </div>
+                  <div id="star-rows" style="display:none">
+                    <div class="drow"><span>Star points</span><input type="number" id="d-starpoints" min="3" max="12"
+                        step="1"></div>
+                    <div class="drow"><span>Star depth</span><input type="number" id="d-stardepth" min="0" max="1"
+                        step="0.05"></div>
+                  </div>
                   <div class="drow"><span>Radius (mm)</span><input type="number" id="d-radius" min="10" max="80"
                       step="1"></div>
                   <div class="drow" id="row-height"><span>Height (mm)</span><input type="number" id="d-height" min="10" max="140"
@@ -194,14 +203,25 @@
                   <div class="hint tight-top" id="mesh-texture-height-hint" style="display:none">
                     Ignored: Texture the whole model prints at the mesh's own height instead.
                   </div>
-                  <div class="drow"><span>Layer height</span><input type="number" id="d-lh" min="0.2" max="0.6"
-                      step="0.05"></div>
-                  <div class="drow"><span>XY twist (turns)</span><input type="number" id="d-xytwist" min="-3" max="3"
+                  <div class="drow"><span data-tech="XY twist, rotate, spiral">Twist (turns)</span><input type="number" id="d-xytwist" min="-3" max="3"
                       step="0.25"></div>
+                  <div class="hint tight-top">Turns the outline as it rises. A round outline shows no
+                    change.</div>
+                  <div class="drow" id="d-bottom"><span data-tech="base type, floor">Bottom</span>
+                    <span>
+                      <label class="radio-inline"><input type="radio" name="d-bottom" value="solid"> Solid</label>
+                      &nbsp;
+                      <label class="radio-inline"><input type="radio" name="d-bottom" value="open"> Open</label>
+                    </span>
+                  </div>
+                  <div class="hint tight-top" id="loop-base-hint" style="display:none">Loop fabric anchors
+                    itself with its own solid cuff (see "Base cuff (turns)" in the Texture step) -
+                    base disks, brim and skirt do not apply here and are not printed.</div>
+
                 </div>
 
                 <hr>
-                <h3 class="section-heading" id="sec-head-asymmetry">Asymmetry</h3>
+                <h3 class="section-heading" id="sec-head-asymmetry">Lean and oval</h3>
                 <div id="sec-body-asymmetry" style="display:none">
                   <div class="drow">
                     <span>Lean (mm)</span>
@@ -217,90 +237,7 @@
                     <input type="number" id="d-ovality" min="-0.4" max="0.4" step="0.05">
                   </div>
 
-                  <div id="star-rows" style="display:none">
-                    <div class="drow"><span>Star points</span><input type="number" id="d-starpoints" min="3" max="12"
-                        step="1"></div>
-                    <div class="drow"><span>Star depth</span><input type="number" id="d-stardepth" min="0" max="1"
-                        step="0.05"></div>
-                  </div>
 
-                </div>
-
-                <hr>
-                <!-- Base and adhesion. Split out of the Asymmetry section, where
-                     every one of these rows used to live: a collapsed-by-default
-                     section named for lean/ovality is not somewhere anyone looks
-                     for "Bottom: Solid/Open", "Base layers", or the hybrid planar
-                     base, and they could not be found at all without first
-                     expanding a heading that claims to be about something else
-                     ("why i could not able to pick the base type solid or open?",
-                     "the planar base is still missing"). Open by default for the
-                     same reason: these decide whether the print sticks. -->
-                <h3 class="section-heading" id="sec-head-base">Base &amp; adhesion</h3>
-                <div id="sec-body-base">
-                  <div class="drow" id="d-bottom" style="margin-top:8px"><span>Bottom</span>
-                    <span>
-                      <label class="radio-inline"><input type="radio" name="d-bottom" value="solid"> Solid</label>
-                      &nbsp;
-                      <label class="radio-inline"><input type="radio" name="d-bottom" value="open"> Open</label>
-                    </span>
-                  </div>
-                  <div class="drow" id="row-base"><span>Base layers</span><input type="number" id="d-base" min="0"
-                      max="3" step="1"></div>
-                  <div class="drow" id="row-brim"><span>Brim loops</span><input type="number" id="d-brim" min="0"
-                      max="5" step="1"></div>
-                  <div class="drow" id="row-basestyle"><span>Base style</span>
-                    <select id="d-basestyle" class="mid-select">
-                      <option value="spiral">Spiral disk</option>
-                      <option value="concentric">Concentric rings</option>
-                    </select>
-                  </div>
-                  <div class="drow" id="row-skirt"><span>Skirt loops</span><input type="number" id="d-skirt" min="0"
-                      max="3" step="1"></div>
-                  <div class="hint tight-top" id="loop-base-hint" style="display:none">Loop fabric anchors
-                    itself with its own solid cuff (see "Solid cuff turns" in the loop settings below) -
-                    base disks, brim and skirt do not apply here and are not printed.</div>
-
-                  <div class="drow" id="row-hybrid-height"><span>Hybrid base height (mm)
-                      <button type="button" class="fm-info-btn"
-                        data-tip="Solid planar layers (real walls + infill, sliced by a local OrcaSlicer install) from the bed up to this height, then the usual non-planar wall continues above it. 0 = off. Zone Overrides apply only to the wall above the base; Point Edit Modifiers are ignored while a base height is set.">&#9432;</button>
-                    </span><input type="number" id="d-hybrid-height" min="0" step="0.5"></div>
-                  <div class="hint tight-top" id="hybrid-preview-note" style="display:none"></div>
-                  <div class="drow" id="row-hybrid-walls"><span>Hybrid wall count</span>
-                    <input type="number" id="d-hybrid-walls" min="1" max="8" step="1"></div>
-                  <div class="drow" id="row-hybrid-infill"><span>Hybrid infill density</span>
-                    <input type="number" id="d-hybrid-infill" min="0" max="1" step="0.05"></div>
-                  <div class="drow" id="row-hybrid-pattern"><span>Hybrid infill pattern</span>
-                    <select id="d-hybrid-pattern" class="mid-select">
-                      <option value="grid">Grid</option>
-                      <option value="line">Line</option>
-                      <option value="triangles">Triangles</option>
-                      <option value="cubic">Cubic</option>
-                      <option value="gyroid">Gyroid</option>
-                      <option value="honeycomb">Honeycomb</option>
-                      <option value="concentric">Concentric</option>
-                      <option value="rectilinear">Rectilinear</option>
-                    </select>
-                  </div>
-                  <!-- "Planar base fan" (#row-hybrid-fan / #d-hybrid-fan,
-                       planar_fan_speed) used to sit here. It is a part-cooling
-                       fan speed, not a base-geometry setting, and it applies to
-                       the mesh-base hybrid too (so it never shared this block's
-                       mesh-base hide rule -- see designer.js refreshShapeRows).
-                       It now lives beside the wall's own Fan min/Fan max in the
-                       Filament settings modal's Part Cooling Fan group. -->
-                  <div class="hint tight-top" id="hybrid-orca-hint" style="display:none">Hybrid planar
-                    base requires a working OrcaSlicer install on the server; this one does not have it
-                    available right now.</div>
-                  <div class="drow" id="row-squish">
-                    <span>First layer height (mm)
-                      <button type="button" class="fm-info-btn"
-                        data-tip="Lower = bead pressed harder into the plate = firmer grip. Auto = 75% of layer height.">&#9432;</button>
-                    </span>
-                    <input type="number" id="d-flh" min="0.1" max="0.6" step="0.05" placeholder="auto">
-                  </div>
-                  <div class="drow" id="row-spacing"><span>Base line spacing</span><input type="number" id="d-spacing"
-                      min="0.9" max="1.5" step="0.05"></div>
                 </div>
 
                 <div id="import-panel">
@@ -339,8 +276,9 @@
                       non-planar wall starts from the nearest point on its outer wall and carries on
                       upward. Total height = model + Height.
                       <b>Wrap around</b>: no solid is printed - the non-planar wall starts at the bed
-                      and follows the model's own outline all the way up, so holes and anything inside
-                      it are lost.
+                      and follows the model's own outline all the way up. The STL is <b>stretched or
+                      squashed to the Height setting above</b>; its holes and anything inside it are
+                      lost.
                     </div>
                     <div class="hint tight-top" id="meshbase-orca-hint" style="display:none">"Print as base"
                       requires a working OrcaSlicer install on the server; this one does not have it
@@ -368,6 +306,83 @@
                     </div>
                   </div>
                 </div>
+                <hr>
+                <!-- More settings: a registered section like any other (see registerSection in
+                     designer.js), so search, "Show setting" and the keyboard open it for free. -->
+                <div class="section-heading ux-more" id="sec-head-more-model">More settings<span
+                    class="ux-more-what">Layer height, base, brim, solid base</span></div>
+                <div id="sec-body-more-model" class="ux-more-body" style="display:none">
+                  <div class="drow"><span>Layer height</span><input type="number" id="d-lh" min="0.2" max="0.6"
+                      step="0.05"></div>
+                <!-- Base and adhesion. Split out of the Asymmetry section, where
+                     every one of these rows used to live: a collapsed-by-default
+                     section named for lean/ovality is not somewhere anyone looks
+                     for "Bottom: Solid/Open", "Base layers", or the hybrid planar
+                     base, and they could not be found at all without first
+                     expanding a heading that claims to be about something else
+                     ("why i could not able to pick the base type solid or open?",
+                     "the planar base is still missing"). Open by default for the
+                     same reason: these decide whether the print sticks.
+                     Bottom: Solid/Open has since moved up into Shape, where it
+                     is always on screen; the More settings heading around this
+                     section names the base and brim it holds. -->
+                <h3 class="section-heading" id="sec-head-base">Base &amp; adhesion</h3>
+                <div id="sec-body-base">
+                  <div class="drow" id="row-base"><span>Base layers</span><input type="number" id="d-base" min="0"
+                      max="3" step="1"></div>
+                  <div class="drow" id="row-brim"><span>Brim loops</span><input type="number" id="d-brim" min="0"
+                      max="5" step="1"></div>
+                  <div class="drow" id="row-basestyle"><span>Base style</span>
+                    <select id="d-basestyle" class="mid-select">
+                      <option value="spiral">Spiral disk</option>
+                      <option value="concentric">Concentric rings</option>
+                    </select>
+                  </div>
+                  <div class="drow" id="row-skirt"><span>Skirt loops</span><input type="number" id="d-skirt" min="0"
+                      max="3" step="1"></div>
+                  <div class="drow" id="row-hybrid-height"><span data-tech="Hybrid base height, planar base, OrcaSlicer">Solid base height (mm)
+                      <button type="button" class="fm-info-btn"
+                        data-tip="Solid planar layers (real walls + infill, sliced by a local OrcaSlicer install) from the bed up to this height, then the usual non-planar wall continues above it. 0 = off. Zone Overrides apply only to the wall above the base; Point Edit Modifiers are ignored while a base height is set.">&#9432;</button>
+                    </span><input type="number" id="d-hybrid-height" min="0" step="0.5"></div>
+                  <div class="hint tight-top" id="hybrid-preview-note" style="display:none"></div>
+                  <div class="drow" id="row-hybrid-walls"><span data-tech="Hybrid wall count">Solid base walls</span>
+                    <input type="number" id="d-hybrid-walls" min="1" max="8" step="1"></div>
+                  <div class="drow" id="row-hybrid-infill"><span data-tech="Hybrid infill density">Solid base infill (0-1)</span>
+                    <input type="number" id="d-hybrid-infill" min="0" max="1" step="0.05"></div>
+                  <div class="drow" id="row-hybrid-pattern"><span data-tech="Hybrid infill pattern">Solid base pattern</span>
+                    <select id="d-hybrid-pattern" class="mid-select">
+                      <option value="grid">Grid</option>
+                      <option value="line">Line</option>
+                      <option value="triangles">Triangles</option>
+                      <option value="cubic">Cubic</option>
+                      <option value="gyroid">Gyroid</option>
+                      <option value="honeycomb">Honeycomb</option>
+                      <option value="concentric">Concentric</option>
+                      <option value="rectilinear">Rectilinear</option>
+                    </select>
+                  </div>
+                  <!-- "Planar base fan" (#row-hybrid-fan / #d-hybrid-fan,
+                       planar_fan_speed) used to sit here. It is a part-cooling
+                       fan speed, not a base-geometry setting, and it applies to
+                       the mesh-base hybrid too (so it never shared this block's
+                       mesh-base hide rule -- see designer.js refreshShapeRows).
+                       It now lives beside the wall's own Fan min/Fan max in the
+                       Filament settings modal's Part Cooling Fan group. -->
+                  <div class="hint tight-top" id="hybrid-orca-hint" style="display:none">Hybrid planar
+                    base requires a working OrcaSlicer install on the server; this one does not have it
+                    available right now.</div>
+                  <div class="drow" id="row-squish">
+                    <span>First layer height (mm)
+                      <button type="button" class="fm-info-btn"
+                        data-tip="Lower = bead pressed harder into the plate = firmer grip. Auto = 75% of layer height.">&#9432;</button>
+                    </span>
+                    <input type="number" id="d-flh" min="0.1" max="0.6" step="0.05" placeholder="auto">
+                  </div>
+                  <div class="drow" id="row-spacing"><span>Base line spacing</span><input type="number" id="d-spacing"
+                      min="0.9" max="1.5" step="0.05"></div>
+                </div>
+
+                </div>
               </div>
 
               <!-- ---- Step 2: Texture (Z waves + surface texture) ---- -->
@@ -392,18 +407,6 @@
                         step="0.1"></div>
                     <div class="drow"><span>Repeats around</span><input type="number" id="d-pwaves" min="1" max="40"
                         step="1"></div>
-                    <div class="drow"><span>Bands over height</span><input type="number" id="d-pbands" min="0" max="30"
-                        step="0.5"></div>
-                    <div class="drow"><span>Pattern twist</span><input type="number" id="d-ptwist" min="-3" max="3"
-                        step="0.25"></div>
-                    <div class="drow"><span>Fade in</span><input type="number" id="d-pfadein" min="0" max="0.5"
-                        step="0.05"></div>
-                    <div class="drow"><span>Fade out</span><input type="number" id="d-pfadeout" min="0" max="0.5"
-                        step="0.05"></div>
-                    <div class="drow"><span>Open lattice (mesh)</span><input type="checkbox" id="d-palternate"></div>
-                    <div class="hint" id="lattice-hint" style="display:none;margin-top:2px">Zigzags bond only at
-                      crossings, forming an open net &#8212; fragile by design. Print SLOW (20-30 mm/s) with max
-                      cooling; best with v-wave or pleats, depth 2-3 mm, 15-40 repeats.</div>
                     <div class="hint" style="margin-top:2px">Radial texture: displaces the wall
                       sideways, never Z &#8212; no probe risk, so it can be bold.</div>
                   </div>
@@ -426,11 +429,90 @@
                     <div class="hint tight-top">0 = use per-turn count</div>
                     <div class="drow"><span>Loops per turn</span><input type="number" id="d-loop-per-turn" min="1"
                         max="48" step="1"></div>
-                    <div class="drow"><span>Row height (mm)</span><input type="number" id="d-loop-row" min="1" max="6"
+                    <!-- min 0 until the printer is known: its own limits replace both ends. A 1 here
+                         raised a finer saved row to 1 and lost it on every reload. -->
+                    <div class="drow"><span>Row height (mm)</span><input type="number" id="d-loop-row" min="0" max="6"
                         step="0.5"></div>
-                    <div class="drow"><span>Loop height (mm)</span><input type="number" id="d-loop-up" min="1" max="8"
+                    <div class="drow"><span>Loop height (mm)</span><input type="number" id="d-loop-up" min="0" max="8"
                         step="0.5"></div>
                     <div class="limit-note" id="loop-zcap" style="margin-top:-4px;margin-bottom:2px"></div>
+                    <div class="hint" style="margin-top:2px">Knitted wall: rows of VERTICAL loop stitches. Each
+                      row climbs by Row height; each stitch dips by Loop height and hooks the row below (Loop
+                      height must exceed Row height). Open fabric, no solid wall. Slow + max cooling.</div>
+                  </div>
+                </div>
+
+                <hr>
+                <h3 class="section-heading" id="sec-head-zwaves">Waves</h3>
+                <div id="sec-body-zwaves">
+                  <div class="drow"><span data-tech="Z waves, non-planar">Waves per turn</span><input type="number" id="d-waves" min="0" max="12" step="1">
+                  </div>
+                  <div class="cv-editor">
+                    <div class="cv-head"><b>Wave amplitude over height</b><button type="button" class="cv-reset"
+                        id="amp-reset">reset</button></div>
+                    <canvas id="amp-curve" width="360" height="100"></canvas>
+                    <div id="amp-readout" class="cv-readout"><b class="cv-readout-mm">--</b><span
+                        class="cv-readout-sub">hover or drag a point</span></div>
+                    <div id="slope-read" class="cv-note"></div>
+                  </div>
+                  <div class="limit-note" id="amp-limit-hint" style="margin-top:-2px"></div>
+                </div>
+
+                <hr>
+                <h3 class="section-heading" id="sec-head-silhouette">Silhouette</h3>
+                <div id="sec-body-silhouette" style="display:none">
+                  <div class="cv-editor" id="sil-section">
+                    <div class="cv-head"><b>Silhouette</b><button type="button" class="cv-reset"
+                        id="sil-reset">reset</button></div>
+                    <div id="sil-mode-bar" class="sil-mode-bar">
+                      <button class="sil-mode-btn" data-silmode="sym" aria-pressed="false">Symmetrical</button>
+                      <button class="sil-mode-btn" data-silmode="asym" aria-pressed="false">Freeform (3D)</button>
+                    </div>
+                    <div id="sil-sym-panel">
+                      <canvas id="sil-curve" width="360" height="100"></canvas>
+                      <div id="sil-readout" class="cv-readout"><b class="cv-readout-mm">--</b><span
+                          class="cv-readout-sub">hover or drag a point</span></div>
+                      <div class="hint" style="margin-top:2px">Scales the whole outline at each height. Drag a point to shape it (Shift = fine). + and - add and remove points.</div>
+                    </div>
+                    <div id="sil-asym-panel" style="display:none">
+                      <div class="hint" style="margin-top:2px">Points appear on the model (draft preview must be
+                        visible). Hover to highlight (orange), drag to bulge or dent. Moved points turn red.</div>
+                      <div class="hint" style="margin-top:4px"><b>Shift+click</b> (or Ctrl+click) to select several
+                        (white ring); drag any one to move the selection together. A plain click selects just that
+                        point. Esc cancels a drag or clears the selection.</div>
+                      <div id="cage-selcount" class="sel-count">No points selected</div>
+                      <div class="btn-row mt-2">
+                        <button id="cage-clear-sel" class="btn" disabled>Clear selection</button>
+                        <button id="cage-reset-sel" class="btn" disabled>Reset selected</button>
+                      </div>
+                      <button id="cage-reset" class="btn btn-block mt-2">Reset all points</button>
+                      <div class="hint" id="cage-note" style="margin-top:4px">Applies to parametric designs (not loop
+                        fabric or STL mode).</div>
+                    </div>
+                  </div>
+                  <label class="row" style="margin-top:6px"><span>Smooth silhouette curvature</span><input
+                      type="checkbox" id="sil-smooth"></label>
+                </div>
+
+                <hr>
+                <div class="section-heading ux-more" id="sec-head-more-texture">More settings<span
+                    class="ux-more-what">Fine tuning, sculpting, height zones</span></div>
+                <div id="sec-body-more-texture" class="ux-more-body" style="display:none">
+                  <div id="pattern-rows-more" style="display:none">
+                    <div class="drow"><span>Bands over height</span><input type="number" id="d-pbands" min="0" max="30"
+                        step="0.5"></div>
+                    <div class="drow"><span>Pattern twist (turns)</span><input type="number" id="d-ptwist" min="-3" max="3"
+                        step="0.25"></div>
+                    <div class="drow"><span>Fade in from bottom</span><input type="number" id="d-pfadein" min="0" max="0.5"
+                        step="0.05"></div>
+                    <div class="drow"><span>Fade out to top</span><input type="number" id="d-pfadeout" min="0" max="0.5"
+                        step="0.05"></div>
+                    <div class="drow"><span data-tech="mesh, zigzag net">Open lattice</span><input type="checkbox" id="d-palternate"></div>
+                    <div class="hint" id="lattice-hint" style="display:none;margin-top:2px">Zigzags bond only at
+                      crossings, forming an open net &#8212; fragile by design. Print SLOW (20-30 mm/s) with max
+                      cooling; best with v-wave or pleats, depth 2-3 mm, 15-40 repeats.</div>
+                  </div>
+                  <div id="loop-rows-more" style="display:none">
                     <div class="drow"><span>Outward lean (mm)</span><input type="number" id="d-loop-out" min="0" max="5"
                         step="0.25"></div>
                     <div class="drow"><span>Alignment</span>
@@ -470,74 +552,15 @@
                         max="30" step="1"></div>
                     <div class="drow"><span>Base cuff (turns)</span><input type="number" id="d-loop-cuff" min="1"
                         max="10" step="1"></div>
-                    <div class="hint" style="margin-top:2px">Knitted wall: rows of VERTICAL loop stitches. Each
-                      row climbs by Row height; each stitch dips by Loop height and hooks the row below (Loop
-                      height must exceed Row height). Open fabric, no solid wall. Slow + max cooling.</div>
                   </div>
-                </div>
-
-                <hr>
-                <h3 class="section-heading" id="sec-head-zwaves">Z waves</h3>
-                <div id="sec-body-zwaves" style="display:none">
-                  <div class="drow"><span>Z waves</span><input type="number" id="d-waves" min="0" max="12" step="1">
-                  </div>
-                  <div class="drow"><span>Z twist (turns)</span><input type="number" id="d-ztwist" min="0" max="2"
+                  <div class="drow"><span data-tech="Z twist">Wave twist (turns)</span><input type="number" id="d-ztwist" min="0" max="2"
                       step="0.25"></div>
 
-                  <div class="cv-editor">
-                    <div class="cv-head"><b>Wave amplitude over height</b><button type="button" class="cv-reset"
-                        id="amp-reset">reset</button></div>
-                    <canvas id="amp-curve" width="360" height="100"></canvas>
-                    <div id="amp-readout" class="cv-readout"><b class="cv-readout-mm">--</b><span
-                        class="cv-readout-sub">hover or drag a point</span></div>
-                    <div id="slope-read" class="cv-note"></div>
-                  </div>
-                  <div class="limit-note" id="amp-limit-hint" style="margin-top:-2px"></div>
-                </div>
-
-                <hr>
-                <h3 class="section-heading" id="sec-head-silhouette">Silhouette Setting</h3>
-                <div id="sec-body-silhouette" style="display:none">
-                  <div class="cv-editor" id="sil-section">
-                    <div class="cv-head"><b>Silhouette</b><button type="button" class="cv-reset"
-                        id="sil-reset">reset</button></div>
-                    <div id="sil-mode-bar" class="sil-mode-bar">
-                      <button class="sil-mode-btn" data-silmode="sym" aria-pressed="false">Symmetrical</button>
-                      <button class="sil-mode-btn" data-silmode="asym" aria-pressed="false">Freeform (3D)</button>
-                    </div>
-                    <div id="sil-sym-panel">
-                      <canvas id="sil-curve" width="360" height="100"></canvas>
-                      <div id="sil-readout" class="cv-readout"><b class="cv-readout-mm">--</b><span
-                          class="cv-readout-sub">hover or drag a point</span></div>
-                      <div class="hint" style="margin-top:2px">Scales the whole outline at each height. Double-click to
-                        add a point, right-click to remove, drag to shape. Shift = fine.</div>
-                    </div>
-                    <div id="sil-asym-panel" style="display:none">
-                      <div class="hint" style="margin-top:2px">Points appear on the model (draft preview must be
-                        visible). Hover to highlight (orange), drag to bulge or dent. Moved points turn red.</div>
-                      <div class="hint" style="margin-top:4px"><b>Shift+click</b> (or Ctrl+click) to select several
-                        (white ring); drag any one to move the selection together. A plain click selects just that
-                        point. Esc cancels a drag or clears the selection.</div>
-                      <div id="cage-selcount" class="sel-count">No points selected</div>
-                      <div class="btn-row mt-2">
-                        <button id="cage-clear-sel" class="btn" disabled>Clear selection</button>
-                        <button id="cage-reset-sel" class="btn" disabled>Reset selected</button>
-                      </div>
-                      <button id="cage-reset" class="btn btn-block mt-2">Reset all points</button>
-                      <div class="hint" id="cage-note" style="margin-top:4px">Applies to parametric designs (not loop
-                        fabric or STL mode).</div>
-                    </div>
-                  </div>
-                  <label class="row" style="margin-top:6px"><span>Smooth silhouette curvature</span><input
-                      type="checkbox" id="sil-smooth"></label>
-                </div>
-
-                <div class="group" style="padding: 12px; border-top: 1px solid var(--line);">
+                <div class="group" style="padding: 6px 0;">
                   <div style="display:flex; align-items:center; gap:8px;">
                     <button id="point-edit-btn" class="btn btn-block pe-entry-btn" type="button"
                       style="flex:1; margin:0;">
-                      <span id="pe-active-dot" class="pe-dot"></span>Point Edit Modifiers<span
-                        class="info-icon">i</span>&#8230;
+                      <span id="pe-active-dot" class="pe-dot"></span>Point Edit Modifiers&#8230;
                     </button>
                     <span class="fm-info-btn"
                       data-tip-html="Physically deform and sculpt the final 3D toolpath.<br><br>Includes tools for Point Mask, Protection, Free-Form Deformation, Smooth, and Radial Push.">&#9432;</span>
@@ -546,7 +569,7 @@
                     apply to the parametric wall (not loop fabric, STL mode, or a hybrid planar base) &#8212; ignored for this design.</div>
                 </div>
 
-                <div class="group" style="padding: 12px; border-top: 1px solid var(--line);">
+                <div class="group" style="padding: 6px 0;">
                   <div style="display:flex; align-items:center; gap:8px;">
                     <button id="zone-btn" class="btn btn-block zo-entry-btn" type="button" style="flex:1; margin:0;">
                       <span id="zo-active-dot" class="zo-dot"></span>Zone Overrides&#8230;
@@ -557,6 +580,7 @@
                   <div class="hint zo-caution" id="zo-scope-note"
                     style="display:none; margin-top:6px; color:var(--warn)">Zone overrides only apply to the parametric
                     wall (not loop fabric, or STL texture mode) &#8212; ignored for this design.</div>
+                </div>
                 </div>
               </div>
               <!-- ---- Step 3: Print ---- -->
@@ -575,14 +599,17 @@
                 </div>
                 <div class="drow"><span>Print speed (mm/s)</span><input type="number" id="d-speed" min="20" max="90"
                     step="1"></div>
-                <div class="drow"><span>Variable speed by radius</span><input type="checkbox" id="d-radius-speed"></div>
+                <div class="section-heading ux-more" id="sec-head-more-print">More settings<span
+                    class="ux-more-what">Line width, slow down where narrow</span></div>
+                <div id="sec-body-more-print" class="ux-more-body" style="display:none">
+                <div class="drow"><span data-tech="Variable speed by radius">Slow down where narrow</span><input type="checkbox" id="d-radius-speed"></div>
                 <div class="hint" id="radius-speed-hint" style="display:none;margin-top:2px">Slows the wall where
                   its radius is small, so narrow sections cool as evenly as wide ones. Only ever slows down &#8212;
                   never above Print speed. <b>Unvalidated:</b> a plain ratio model, not a measured curve, and
                   untested on a real print.</div>
                 <div class="hint" id="radius-speed-scope-note" style="display:none;margin-top:2px">Only applies to
                   the parametric wall (not loop fabric or STL texture mode) &#8212; ignored for this design.</div>
-                <div class="drow"><span>Line width override</span><input type="number" id="d-lwoverride" min="0.1"
+                <div class="drow"><span data-tech="Line width override, bead">Line width (mm)</span><input type="number" id="d-lwoverride" min="0.1"
                     max="1.2" step="0.05" placeholder="auto"></div>
 
                 <div class="cv-editor">
@@ -592,7 +619,8 @@
                   <div id="width-readout" class="cv-readout"><b class="cv-readout-mm">--</b><span
                       class="cv-readout-sub">hover or drag a point</span></div>
                   <div class="hint" style="margin-top:2px">Scales bead width at each height (0.6-1.8&times;).
-                    Double-click to add a point, right-click to remove, drag to shape. Shift = fine.</div>
+                    Drag a point to shape it (Shift = fine). + and - add and remove points.</div>
+                </div>
                 </div>
               </div>
 
@@ -601,8 +629,8 @@
               <div class="step-panel" id="step-generate">
                 <div class="group" id="output-print" style="margin-top: 12px;">
                   <h3 class="section-heading" style="margin-bottom: 4px;">Print it</h3>
-                  <div class="hint tight-top">Produces the specialized single-wall, non-planar G-code toolpath that this
-                    slicer creates. This is ready to be sent straight to your 3D printer.</div>
+                  <div class="hint tight-top">Makes the single-wall, non-planar G-code and checks it against your
+                    printer's limits. Read any warnings here before you print.</div>
                   <button id="gen-btn" class="btn btn-primary btn-block mt-2">Generate &amp; preview</button>
                   <div id="gen-status" class="gen-status" role="status"></div>
                   <div id="gen-progress" class="gen-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"
@@ -620,7 +648,7 @@
                   <div class="hint tight-top">Saves all your current design parameters (shape, texture, silhouette, and
                     print settings) as a native <code>.trident</code> file so you can safely reload and edit it later.
                   </div>
-                  <button id="save-design" class="btn btn-primary btn-block mt-2" title="Save design">Save design
+                  <button id="save-design" class="btn btn-block mt-2" title="Save design">Save design
                     (.trident)</button>
                 </div>
 
@@ -631,7 +659,7 @@
                   <div class="hint tight-top">Exports the sculpted surface as a watertight 3D model (STL). Use this if
                     you want to slice the design as a thick, SOLID part in a standard slicer (like Orca or PrusaSlicer)
                     instead of printing it in vase mode.</div>
-                  <button id="export-stl-btn" class="btn btn-primary btn-block mt-2">Export STL</button>
+                  <button id="export-stl-btn" class="btn btn-block mt-2">Export STL</button>
                 </div>
               </div>
             </div>
@@ -654,7 +682,7 @@
             </div>
 
             <div class="group" id="stats-group" style="display:none">
-              <h2 id="sec-head-printstats">Print stats</h2>
+              <h2 id="sec-head-printstats">Details</h2>
               <div id="sec-body-printstats">
                 <div class="stat"><span>File</span><span id="s-name">&#8211;</span></div>
                 <div class="stat"><span>Extrude moves</span><span id="s-moves">&#8211;</span></div>
@@ -710,8 +738,11 @@
         </div>
         <!-- step-nav: pinned to bottom of panel, shown only in Design mode -->
         <div id="step-nav" class="step-nav">
+          <div id="ux-footnote" class="ux-footnote"></div>
           <button id="step-back" class="btn">Back</button>
-          <button id="step-next" class="btn btn-primary">Next</button>
+          <button id="step-next" class="btn">Next</button>
+          <button id="footer-generate" class="btn btn-primary" type="button"
+            title="Generate the G-code (Ctrl+Enter)">Generate</button>
         </div>
       </div>
       <div id="splitter" class="splitter" title="Drag to resize"></div>
@@ -729,19 +760,19 @@
           aria-label="Orientation cube: click a face to snap the camera to that view"></canvas>
         <div id="telemetry-card" class="telemetry-card" style="display:none">
           <div class="telemetry-header">
-            <span class="telemetry-title">Telemetry</span>
-            <button id="telemetry-toggle" class="telemetry-toggle" type="button" title="Collapse telemetry"
+            <span class="telemetry-title" title="Telemetry: what the printer does at the point shown on the slider">Live readout</span>
+            <button id="telemetry-toggle" class="telemetry-toggle" type="button" title="Show or hide the live readout" aria-label="Live readout"
               aria-expanded="true" aria-controls="telemetry-group">&#9662;</button>
           </div>
           <div id="telemetry-group" class="readout-telemetry">
-            <div class="stat"><span>Speed</span><span id="tm-speed" class="tm">&#8211;</span></div>
-            <div class="stat"><span>Flow rate</span><span id="tm-flow" class="tm">&#8211;</span></div>
-            <div class="stat"><span>Fan min</span><span id="tm-fan-min" class="tm">&#8211;</span></div>
-            <div class="stat"><span>Fan max</span><span id="tm-fan-max" class="tm">&#8211;</span></div>
-            <div class="stat"><span>Z height</span><span id="tm-z" class="tm">&#8211;</span></div>
+            <div class="stat"><span title="How fast the nozzle moves along its path">Nozzle speed</span><span id="tm-speed" class="tm">&#8211;</span></div>
+            <div class="stat"><span title="Volume of plastic per second (flow rate)">Plastic flow</span><span id="tm-flow" class="tm">&#8211;</span></div>
+            <div class="stat"><span title="Lowest fan speed in the whole file">Fan, lowest</span><span id="tm-fan-min" class="tm">&#8211;</span></div>
+            <div class="stat"><span title="Highest fan speed in the whole file">Fan, highest</span><span id="tm-fan-max" class="tm">&#8211;</span></div>
+            <div class="stat"><span title="Height of the nozzle above the bed (Z)">Height (Z)</span><span id="tm-z" class="tm">&#8211;</span></div>
             <div class="stat"><span>Layer height</span><span id="tm-lh" class="tm">&#8211;</span></div>
             <div class="stat"><span>Line width</span><span id="tm-lw" class="tm">&#8211;</span></div>
-            <div class="stat"><span>Nozzle</span><span id="tm-nz" class="tm">&#8211;</span></div>
+            <div class="stat"><span title="Nozzle diameter">Nozzle size</span><span id="tm-nz" class="tm">&#8211;</span></div>
             <div class="stat"><span>Nozzle temp</span><span id="tm-temp" class="tm">&#8211;</span></div>
           </div>
         </div>
@@ -771,12 +802,13 @@
           </div>
         </div>
         <div id="tl-wrap" class="machine-readout" style="display:none">
-          <canvas id="spark" class="spark"></canvas>
+          <div id="tl-hover" class="uxc-hover" style="display:none"></div>
+          <canvas id="spark" class="spark" role="img" aria-label="Plastic flow over the whole print"></canvas>
           <div id="timeline" class="timeline">
-            <button id="play" title="Play / pause">&#9654;</button>
+            <button id="play" type="button" title="Play (space)" aria-label="Play">&#9654;</button>
             <input id="scrub" type="range" min="0" max="1000" value="1000" aria-label="Playback position"
               title="Drag to scrub through the print">
-            <select id="speed" title="Playback speed">
+            <select id="speed" title="Playback speed" aria-label="Playback speed">
               <option value="1">1&times; (real time)</option>
               <option value="2">2&times;</option>
               <option value="4">4&times;</option>
@@ -1582,7 +1614,7 @@ Range: [0%, 100%]">Seam intensity (%)</span>
              hint-density toggle hides those, and this sentence is the only
              thing on screen that says when the control above does anything. -->
         <div class="pm-field-note">Only takes effect when a hybrid/planar base is
-          enabled (Model tab: Hybrid base height, or a mesh base).</div>
+          enabled (Model step: Solid base height, or a mesh base).</div>
 
         <!-- Base cooling curve (advanced). Everything below is inert unless
              the checkbox is on: the server reads NONE of these fields without
@@ -1812,6 +1844,7 @@ Range: [0%, 100%]">Seam intensity (%)</span>
       <div class="sr-modal-body">
         <p id="sr-desc" class="sr-lead">This browser still has the design you were
           working on last time.</p>
+        <canvas id="sr-picture" class="sr-picture" role="img" aria-label="Picture of your saved design" hidden></canvas>
         <div id="sr-summary" class="sr-summary"></div>
         <p class="sr-note">Starting new resets the design to its defaults. Your
           imported printers, the printer you have selected, and panel preferences
@@ -1827,12 +1860,9 @@ Range: [0%, 100%]">Seam intensity (%)</span>
   </div>
 
   <!-- ================================================================= -->
-  <!-- How-to-use guide -- six-slide onboarding modal. Auto-opens on a    -->
-  <!-- true first visit (see guide.js for the exact conditions -- it must -->
-  <!-- NEVER auto-open inside dev_smoke.html's iframe harness, which      -->
-  <!-- clicks real controls for its assertions). Reachable afterwards via -->
-  <!-- the "?" button beside #toggle-hints, or the "?" key. Ordinary      -->
-  <!-- --accent chrome, matching .sr-modal / .pm-modal.                   -->
+  <!-- How-to-use guide: six short pages. Never opens by itself (a first  -->
+  <!-- visit gets the welcome in ux_start.js). Opened by Help in the top  -->
+  <!-- bar or the "?" key.                                                -->
   <!-- ================================================================= -->
   <div id="guide-modal" class="guide-modal" style="display:none">
     <div class="guide-modal-backdrop"></div>
@@ -1846,10 +1876,6 @@ Range: [0%, 100%]">Seam intensity (%)</span>
 
         <div class="guide-slide" data-slide="0">
           <h3>Read this first</h3>
-          <div class="guide-fig" aria-hidden="true">
-            <img class="guide-shot" src="guide/00-read-first.png" alt="">
-            <div class="gf-caption">Measured after a probe strike &#8212; not a published spec.</div>
-          </div>
           <ul>
             <li>This tool generates non-planar toolpaths directly &#8212; it is not a slicer
               post-processor.</li>
@@ -1860,22 +1886,23 @@ Range: [0%, 100%]">Seam intensity (%)</span>
             <li>Example: the built-in Trident profile caps wave height at 0.95 mm &#8212; a number
               set after a probe strike, not a published spec.</li>
           </ul>
+          <button class="btn guide-show" type="button" data-tour="printer">Show me where</button>
         </div>
 
         <div class="guide-slide" data-slide="1">
           <h3>Fastest start</h3>
-          <div class="guide-fig" data-frames="guide/01-fastest-start" data-count="6" aria-hidden="true"></div>
           <ul>
-            <li>Pick a preset from the preset bar at the top of Design.</li>
+            <li>Press <b>Browse designs</b> above the four steps and pick a picture.</li>
             <li>Press <b>Generate &amp; preview</b>.</li>
             <li>Read the safety report that appears under the button before printing.</li>
-            <li>Presets are pre-tuned and already sized to fit the selected machine's limits.</li>
+            <li>A preset is a finished design, not a promise: Twisted Star and Aggressive Twist Star
+              are known to give warnings.</li>
           </ul>
+          <button class="btn guide-show" type="button" data-tour="start">Show me where</button>
         </div>
 
         <div class="guide-slide" data-slide="2">
           <h3>The four steps</h3>
-          <div class="guide-fig" data-frames="guide/02-four-steps" data-count="5" aria-hidden="true"></div>
           <ul>
             <li><b>1. Model</b> &#8212; pick a shape and its size, or import your own STL.</li>
             <li><b>2. Texture</b> &#8212; shape the Z-wave and silhouette curves, add a surface
@@ -1883,11 +1910,11 @@ Range: [0%, 100%]">Seam intensity (%)</span>
             <li><b>3. Print</b> &#8212; nozzle, speed, filament and temperatures.</li>
             <li><b>4. Generate</b> &#8212; run it, read the safety report, download.</li>
           </ul>
+          <button class="btn guide-show" type="button" data-tour="steps">Show me where</button>
         </div>
 
         <div class="guide-slide" data-slide="3">
           <h3>Shaping</h3>
-          <div class="guide-fig" data-frames="guide/03-shaping" data-count="5" aria-hidden="true"></div>
           <ul>
             <li>Two curve editors: <b>Wave amplitude over height</b> and <b>Silhouette</b> (radius
               scale). In both, the left edge is the bottom of the print, the right edge the top.</li>
@@ -1897,11 +1924,11 @@ Range: [0%, 100%]">Seam intensity (%)</span>
             <li>The base itself always follows the wall's own bottom cross-section, not a fixed
               disk.</li>
           </ul>
+          <button class="btn guide-show" type="button" data-tour="texture">Show me where</button>
         </div>
 
         <div class="guide-slide" data-slide="4">
           <h3>Textures</h3>
-          <div class="guide-fig" data-frames="guide/04-textures" data-count="3" aria-hidden="true"></div>
           <ul>
             <li>Seven radial wave patterns (v-wave, h-wave, ripple, diamond, bubbles, pleats,
               hammered), plus loop fabric.</li>
@@ -1910,11 +1937,11 @@ Range: [0%, 100%]">Seam intensity (%)</span>
             <li>It anchors itself on its own solid cuff, so it prints no base, brim or skirt
               &#8212; the panel hides those controls while it is selected.</li>
           </ul>
+          <button class="btn guide-show" type="button" data-tour="texture">Show me where</button>
         </div>
 
         <div class="guide-slide" data-slide="5">
           <h3>After generating</h3>
-          <div class="guide-fig" data-frames="guide/05-after-generating" data-count="4" aria-hidden="true"></div>
           <ul>
             <li>The viewer: a playback timeline, colour modes (plain / height / overhang), the
               measure tool, and the orientation cube.</li>
@@ -1924,11 +1951,13 @@ Range: [0%, 100%]">Seam intensity (%)</span>
               and <b>Ctrl+Z</b> / <b>Ctrl+Shift+Z</b> to undo/redo.</li>
             <li>Your design autosaves to this browser as you go.</li>
           </ul>
+          <button class="btn guide-show" type="button" data-tour="generate">Show me where</button>
         </div>
 
       </div>
       <div class="guide-modal-footer">
         <button id="guide-back" class="btn" type="button">Skip</button>
+        <button id="guide-tour" class="btn" type="button">Show me around</button>
         <div id="guide-dots" class="guide-dots" aria-hidden="true"></div>
         <button id="guide-next" class="btn btn-primary" type="button">Next</button>
       </div>
@@ -1953,16 +1982,16 @@ Range: [0%, 100%]">Seam intensity (%)</span>
 
   <script src="preview_math.js"></script>
   <script src="param_help.js"></script>
+  <script src="ux_canvas.js"></script>
   <script src="designer.js"></script>
+  <script src="ux_controls.js"></script>
 
   <!-- ============================================================= -->
-  <!-- How-to-use guide: trigger button + auto-open logic + the modal -->
-  <!-- itself (#guide-modal above). Independent of designer.js -- the  -->
-  <!-- two only interact through the 'design-state' localStorage key,  -->
-  <!-- which is what keeps this from ever racing the session-restore   -->
-  <!-- modal (see the comment at the top of guide.js).                 -->
+  <!-- guide.js: the guide dialog and the first-visit rule.            -->
+  <!-- ux_start.js: welcome, preset gallery, tour, session picture.    -->
   <!-- ============================================================= -->
   <script src="guide.js"></script>
+  <script src="ux_start.js"></script>
 </body>
 
 </html>

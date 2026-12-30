@@ -198,24 +198,25 @@ def test_generate_py_never_passes_a_shared_profile_instance():
     PRINTER_PROFILES[...] entry directly (CLAUDE.md: no machine limit may be
     a module constant, and PRINTER_PROFILES must never be corrupted for
     every future caller by one config file)."""
-    import inspect
+    import copy
     import generate
-    src = inspect.getsource(generate)
-    i = src.find("apply_machine_overrides(")
-    check(i != -1, "generate.py calls apply_machine_overrides")
-    # The two profile-construction sites immediately above that call, in
-    # generate.py's own source: dataclasses.replace(...) for --printer (a
-    # NEW instance) and a bare PrinterProfile(...) otherwise (also new).
-    # Neither is `profiles[args.printer]` or `TRIDENT` passed directly.
-    window = src[max(0, i - 700):i]
-    check("replace(profiles[args.printer]" in window or "PrinterProfile(nozzle_diameter=" in window,
-          "the profile reaching apply_machine_overrides is a fresh copy "
-          "(dataclasses.replace(...) or PrinterProfile(...)), not a shared "
-          "instance", window[-200:])
-    check("apply_machine_overrides(TRIDENT" not in src
-          and "apply_machine_overrides(PRINTER_PROFILES" not in src,
-          "apply_machine_overrides is never called directly on TRIDENT or "
-          "a PRINTER_PROFILES entry")
+    before = copy.deepcopy((PRINTER_PROFILES, TRIDENT))
+    argv = sys.argv
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "c.json"
+        cfg.write_text(json.dumps({"machine": {"z_amp_max": 0.11, "max_z_velocity": 3}}))
+        for extra in ([], ["--printer", "trident"], ["--printer", "bambu_a1"]):
+            sys.argv = ["generate.py", "--config", str(cfg), "--height", "2", "--z-amp", "0.1",
+                        "--out", str(Path(tmp) / "o.gcode"), *extra]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = generate.main()
+            finally:
+                sys.argv = argv
+            used = "max_z_velocity=3" in (Path(tmp) / "o.gcode").read_text()
+            check(code in (0, None) and used, "config machine block is used %s" % extra, code)
+            check((PRINTER_PROFILES, TRIDENT) == before,
+                  "one config file leaves the built-in printers alone %s" % extra)
 
 
 # ---------------------------------------------------------------------------

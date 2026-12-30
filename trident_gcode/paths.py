@@ -396,13 +396,15 @@ class PathPoint:
     oy: float = 0.0
 
 
-def recompute_gap_tilt(pts: list[PathPoint], ppt: int) -> None:
+def recompute_gap_tilt(pts: list[PathPoint], ppt: int,
+                       gaps: list[float | None] | None = None) -> None:
     """Set each point's gap (true vertical distance to the point one turn
-    below) and wall tilt from the FINAL geometry. None on the first turn."""
+    below) and wall tilt from the FINAL geometry. None on the first turn.
+    ``gaps``: distances to the plastic really underneath, where those differ."""
     for i, p in enumerate(pts):
         if i >= ppt:
             prev = pts[i - ppt]
-            p.gap = p.z - prev.z
+            p.gap = p.z - prev.z if gaps is None else gaps[i]
             # Radial change relative to the (possibly moving) cross-section
             # centre, each point from its own.
             dr = (math.hypot(p.x - p.ox, p.y - p.oy)
@@ -449,10 +451,412 @@ def floor_z(z: float, below_z: float | None, layer_height: float,
     return limit if z < limit - _FLOOR_TOL else z
 
 
+# ---------------------------------------------------- plastic really underneath
+# floor_z() compares a point with the SAME INDEX one turn down. That is the
+# plastic under the nozzle only while the outline stays where it is. Twist,
+# lean, a changing silhouette or cage, a moving pattern and the point edits all
+# shift a turn sideways, and on a waved wall another part of the turn below,
+# at another height, then lies under the nozzle. The functions here look the
+# plastic up by its place on the bed instead.
+
+# Nozzle below laid plastic by less than this share of a layer height is the
+# rounding of two polylines, not a strike.
+_STRIKE_TOL = 0.05
+
+
+class _LaidPlastic:
+    """The wall laid so far, as segments k-1 -> k, found by place."""
+
+    def __init__(self, xs, ys, zs, reach):
+        self.xs, self.ys, self.zs, self.reach = xs, ys, zs, reach
+        self.cell = max(1.5, 2.0 * reach)
+        self.segs: dict = {}       # cell -> [(top z, k)]
+        self.top: dict = {}        # cell -> highest z ever laid in it
+
+    def _cells(self, k, grow):
+        x0, x1, y0, y1 = self.xs[k - 1], self.xs[k], self.ys[k - 1], self.ys[k]
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        c = self.cell
+        a, b = int((x0 - grow) // c), int((x1 + grow) // c)
+        d, e = int((y0 - grow) // c), int((y1 + grow) // c)
+        if a == b and d == e:
+            return ((a, d),)
+        return [(i, j) for i in range(a, b + 1) for j in range(d, e + 1)]
+
+    def lay(self, k, low, keep_from):
+        """Add segment k. ``low``: nothing at or under it matters any more,
+        except segments from ``keep_from`` on."""
+        z0, z1 = self.zs[k - 1], self.zs[k]
+        hi = z0 if z0 > z1 else z1
+        for c in self._cells(k, 0.0):
+            old = self.segs.get(c)
+            if old is None:
+                self.segs[c] = [(hi, k)]
+                self.top[c] = hi
+                continue
+            if len(old) > 24 and len(old) % 8 == 0:
+                old[:] = [q for q in old if q[0] > low or q[1] >= keep_from]
+            old.append((hi, k))
+            if hi > self.top[c]:
+                self.top[c] = hi
+
+    def under(self, i, above):
+        """[(u, plastic z, distance, k)]: where segment i (u = 0..1 along it)
+        passes over, or within reach beside, a strand reaching over ``above``.
+        Per strand only its nearest place counts, not everything in a circle:
+        on a slope that would find the strand's own higher part."""
+        xs, ys, zs = self.xs, self.ys, self.zs
+        r = self.reach
+        ax, ay, bx, by = xs[i - 1], ys[i - 1], xs[i], ys[i]
+        fx, fy = bx - ax, by - ay
+        ff = fx * fx + fy * fy
+        found: list = []
+        seen: set = set()
+        # Out of reach at a glance: both ends off to the same side.
+        x0, x1 = (ax - r, bx + r) if ax < bx else (bx - r, ax + r)
+        y0, y1 = (ay - r, by + r) if ay < by else (by - r, ay + r)
+        for c in self._cells(i, r):
+            if self.top.get(c, above) <= above:
+                continue
+            for hi, k in self.segs[c]:
+                if hi <= above:
+                    continue
+                cx, dx = xs[k - 1], xs[k]
+                if (cx < x0 and dx < x0) or (cx > x1 and dx > x1):
+                    continue
+                cy, dy = ys[k - 1], ys[k]
+                if (cy < y0 and dy < y0) or (cy > y1 and dy > y1) or k in seen:
+                    continue
+                seen.add(k)
+                ex, ey = dx - cx, dy - cy
+                ll = ex * ex + ey * ey
+                if ll <= 0.0:
+                    continue
+                z0, rise = zs[k - 1], zs[k] - zs[k - 1]
+                for u, px, py in ((0.0, ax, ay), (1.0, bx, by)):
+                    v = ((px - cx) * ex + (py - cy) * ey) / ll
+                    if v < 0.0:
+                        continue            # nearer to the segment before
+                    if v > 1.0:
+                        # The corner itself, unless the next segment is nearer.
+                        if ((px - dx) * (xs[k + 1] - dx)
+                                + (py - dy) * (ys[k + 1] - dy)) > 0.0:
+                            continue
+                        v = 1.0
+                    d = math.hypot(cx + ex * v - px, cy + ey * v - py)
+                    if d <= r:
+                        found.append((u, z0 + rise * v, d, k))
+                if ff > 0.0:                # its corner beside this segment
+                    u = ((dx - ax) * fx + (dy - ay) * fy) / ff
+                    if 0.0 < u < 1.0:
+                        d = math.hypot(ax + fx * u - dx, ay + fy * u - dy)
+                        if d <= r:
+                            found.append((u, zs[k], d, k))
+                den = fx * ey - fy * ex
+                if den != 0.0:              # the two strands cross
+                    u = ((cx - ax) * ey - (cy - ay) * ex) / den
+                    v = ((cx - ax) * fy - (cy - ay) * fx) / den
+                    if 0.0 < u < 1.0 and 0.0 <= v <= 1.0:
+                        found.append((u, z0 + rise * v, 0.0, k))
+        return found
+
+
+def _lowest_from(zs: list[float]) -> list[float]:
+    """out[i] = lowest of zs[i:]."""
+    out = zs[:]
+    for i in range(len(zs) - 2, -1, -1):
+        if out[i + 1] < out[i]:
+            out[i] = out[i + 1]
+    return out
+
+
+def wall_strikes(xs: list[float], ys: list[float], zs: list[float], ppt: int,
+                 layer_height: float, line_width: float) -> bool:
+    """Does this wall drive the nozzle into plastic it laid earlier?
+
+    Cheap where it cannot: only plastic higher than something still to come is
+    remembered, which is nothing at all on a wall without waves.
+    """
+    n = len(zs)
+    lag = max(4, ppt // 4)          # not the strand still being drawn
+    tol = _STRIKE_TOL * layer_height
+    low = _lowest_from(zs)
+    laid = _LaidPlastic(xs, ys, zs, line_width / 2.0)
+    for i in range(lag + 1, n):
+        k = i - lag
+        if zs[k] > low[i] + tol or zs[k - 1] > low[i] + tol:
+            laid.lay(k, low[i], n)
+        if not laid.segs:
+            continue
+        z0, z1 = zs[i - 1], zs[i]
+        for u, zc, _d, _k in laid.under(i, (z0 if z0 < z1 else z1) + tol):
+            if zc - (z0 + (z1 - z0) * u) > tol:
+                return True
+    return False
+
+
+def _steepest(xs: list[float], ys: list[float], zs: list[float]) -> float:
+    """The steepest climb or drop along the strand, mm per mm."""
+    out = 0.0
+    for i in range(1, len(zs)):
+        dz = abs(zs[i] - zs[i - 1])
+        run = math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1])
+        if run > 1e-3 and dz > out * run:
+            out = dz / run
+    return out
+
+
+def _no_cliff(xs, ys, zs, gaps, i, z, slope, last) -> float:
+    """Height for point i that keeps the strand from dropping or climbing more
+    steeply than the design's own steepest place: a nozzle coming down a cliff
+    would hit the bead it has just laid. Raises the low side only: this point,
+    or the ones before it (not beyond ``last``)."""
+    run = math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1])
+    z = max(z, zs[i - 1] - slope * run)
+    need, k = z, i
+    while k > last:
+        need -= slope * math.hypot(xs[k] - xs[k - 1], ys[k] - ys[k - 1])
+        k -= 1
+        up = need - zs[k]
+        if up <= _FLOOR_TOL:
+            break
+        zs[k] = need
+        if gaps[k] is not None:
+            gaps[k] += up
+    return z
+
+
+def _beneath(xs, ys, zs, k, x, y, lo, hi):
+    """(z, distance, k) of the place on the strand nearest to (x, y), walking
+    from vertex k (lo <= k <= hi) for as long as it gets nearer."""
+    d = (xs[k] - x) ** 2 + (ys[k] - y) ** 2
+    while k < hi:
+        e = (xs[k + 1] - x) ** 2 + (ys[k + 1] - y) ** 2
+        if e >= d:
+            break
+        k, d = k + 1, e
+    while k > lo:
+        e = (xs[k - 1] - x) ** 2 + (ys[k - 1] - y) ** 2
+        if e >= d:
+            break
+        k, d = k - 1, e
+    z = zs[k]
+    for m in (k - 1, k + 1):
+        if lo <= m <= hi:
+            ex, ey = xs[m] - xs[k], ys[m] - ys[k]
+            ll = ex * ex + ey * ey
+            if ll > 0.0:
+                v = ((x - xs[k]) * ex + (y - ys[k]) * ey) / ll
+                if v > 0.0:
+                    v = min(v, 1.0)
+                    e = (xs[k] + ex * v - x) ** 2 + (ys[k] + ey * v - y) ** 2
+                    if e < d:
+                        d, z = e, zs[k] + (zs[m] - zs[k]) * v
+    return z, math.sqrt(d), k
+
+
+def rest_on_plastic(xs: list[float], ys: list[float], raw: list[float],
+                    ppt: int, layer_height: float, line_width: float,
+                    surface_z: float = 0.0,
+                    closing: list[float] | None = None,
+                    asked: list[float] | None = None,
+                    ) -> tuple[list[float], list[float | None]]:
+    """Z for a wall that wall_strikes(): every point follows ``raw``, its asked
+    height, but stays between the least and the most a bead can stand over the
+    plastic really under it. So the nozzle neither sinks into a turn nor lays
+    one in the air, and a wave the wall cannot carry comes out lower.
+
+    ``asked`` is the height without waves, None for ``raw``: where that climbs
+    by more than a turn may (a point edit stretching the wall), so may this.
+    ``closing`` is floor_z()'s nominal height, for a wall whose own design
+    closes up. Returns the heights and the true gap under each point, None on
+    the first turn.
+    """
+    n = len(raw)
+    lag = max(4, ppt // 4)
+    half = line_width / 2.0
+    step = _MAX_AMP_STEP * layer_height
+    zs = raw[:]
+    base = asked if asked is not None else raw
+    gaps: list[float | None] = [None] * n
+    laid = _LaidPlastic(xs, ys, zs, line_width)
+    slope = _steepest(xs, ys, raw)
+    at = 0                          # vertex of the turn below, followed along
+    lowest = -math.inf              # of the last whole turn
+    for i in range(n):
+        z = raw[i] if raw[i] > surface_z else surface_z
+        if i <= lag:
+            zs[i] = z
+            continue
+        if i % ppt == 0:
+            lowest = min(zs[i - ppt:i])
+        laid.lay(i - lag, lowest, i - 2 * ppt)
+        g_min, g_max = layer_height - step, layer_height + step
+        under = None
+        if i >= ppt:
+            if closing is not None:
+                g_min = min(g_min, max(closing[i] - closing[i - ppt], 0.0))
+            g_max = max(g_max, base[i] - base[i - ppt])
+            x, y = xs[i], ys[i]
+            lo, hi = max(0, i - 2 * ppt), i - ppt // 2
+            at = min(max(at + 1, lo), hi)
+            under, d, at = _beneath(xs, ys, zs, at, x, y, lo, hi)
+            if d > half:
+                # Lost the strand (a sharp corner, an overhang): look at all
+                # of the last turn for the nearest place.
+                for m in range(max(0, i - ppt - ppt // 2), hi + 1, 4):
+                    if (xs[m] - x) ** 2 + (ys[m] - y) ** 2 < d * d:
+                        got = _beneath(xs, ys, zs, m, x, y, lo, hi)
+                        if got[1] < d:
+                            under, d, at = got
+            # Off to the side the plastic says less about this place: the wall
+            # may be higher or lower there by its own slope.
+            loose = slope * max(0.0, d - half)
+            z = max(min(z, under + g_max + loose), under + g_min - loose,
+                    surface_z)
+        # Whatever else is there: another strand, an older turn, a crossing.
+        lift = 0.0
+        for u, zc, d, k in laid.under(i, min(z, zs[i - 1]) - g_min):
+            # Beside the nozzle and part of the same turn: level is enough.
+            g = g_min if k <= i - ppt // 2 else 0.0
+            if u == 1.0:
+                if zc + g - max(0.0, d - half) > z:
+                    z = zc + g - max(0.0, d - half)
+                    if under is not None and d <= half and zc > under:
+                        under = zc
+            elif u > 0.0:
+                lift = max(lift, zc + g - max(0.0, d - half)
+                           - (zs[i - 1] + (z - zs[i - 1]) * u))
+        if lift > 0.0:
+            zs[i - 1] += lift
+            z += lift
+            if gaps[i - 1] is not None:
+                gaps[i - 1] += lift
+            _no_cliff(xs, ys, zs, gaps, i - 1, zs[i - 1], slope, i - lag + 1)
+        zs[i] = z = _no_cliff(xs, ys, zs, gaps, i, z, slope, i - lag + 1)
+        if under is not None:
+            gaps[i] = z - under
+    return zs, gaps
+
+
+def raise_off_plastic(xs: list[float], ys: list[float], floored: list[float],
+                      ppt: int, layer_height: float, line_width: float,
+                      closing: list[float] | None = None,
+                      most: float = 0.0,
+                      ) -> tuple[list[float], list[float | None]] | None:
+    """The small repair: lift only the points that sink into a strand, and
+    leave the rest of the wall alone. None when some point would have to rise
+    by more than ``most`` mm - then the turns above ride up on it, and laying
+    the whole wall out by rest_on_plastic() is the smaller change."""
+    n = len(floored)
+    lag = max(4, ppt // 4)
+    half = line_width / 2.0
+    least = (1.0 - _MAX_AMP_STEP) * layer_height
+    zs = floored[:]
+    gaps: list[float | None] = [None] * n
+    laid = _LaidPlastic(xs, ys, zs, line_width)
+    low = _lowest_from(floored)
+    slope = _steepest(xs, ys, floored)
+    for i in range(lag + 1, n):
+        k = i - lag
+        if max(zs[k], zs[k - 1]) + least > low[i]:
+            laid.lay(k, low[i] - least, n)
+        g_min = least
+        if closing is not None and i >= ppt:
+            g_min = min(g_min, max(closing[i] - closing[i - ppt], 0.0))
+        z, under, lift = zs[i], None, 0.0
+        if i >= ppt:
+            under = zs[i - ppt]
+            z = max(z, under + g_min)
+        for u, zc, d, k in laid.under(i, min(z, zs[i - 1]) - g_min):
+            g = g_min if k <= i - ppt // 2 else 0.0
+            if u == 1.0:
+                if zc + g - max(0.0, d - half) > z + _FLOOR_TOL:
+                    z = zc + g - max(0.0, d - half)
+                    if under is not None and d <= half:
+                        under = zc
+            elif u > 0.0:
+                lift = max(lift, zc + g - max(0.0, d - half)
+                           - (zs[i - 1] + (z - zs[i - 1]) * u))
+        if lift > _FLOOR_TOL:
+            zs[i - 1] += lift
+            z += lift
+            if gaps[i - 1] is not None:
+                gaps[i - 1] += lift
+            _no_cliff(xs, ys, zs, gaps, i - 1, zs[i - 1], slope, i - lag + 1)
+        zs[i] = z = _no_cliff(xs, ys, zs, gaps, i, z, slope, i - lag + 1)
+        if z - floored[i] > most or zs[i - 1] - floored[i - 1] > most:
+            return None
+        if under is not None:
+            gaps[i] = z - under
+    return zs, gaps
+
+
+@dataclass
+class SettledWall:
+    """What settle_wall() changed."""
+    zs: list[float]
+    gaps: list[float | None]
+    moved: int                  # points not at the height they had
+    worst: float                # mm, the largest such difference
+    anew: bool                  # laid out from ``raw``: floor_z() has no part
+
+
+def settle_wall(xs: list[float], ys: list[float], raw: list[float],
+                floored: list[float], ppt: int, layer_height: float,
+                line_width: float, *, surface_z: float = 0.0,
+                bed_z: float | None = None,
+                closing: list[float] | None = None,
+                asked: list[float] | None = None) -> SettledWall | None:
+    """The second half of the floor, for a whole wall. ``floored`` are the
+    heights floor_z() left, ``raw`` those before it. None: the wall never meets
+    its own plastic and stays exactly as it is.
+    """
+    if bed_z is not None and min(floored) < bed_z - 1e-6:
+        return None                 # refused by GcodeWriter, see floor_z()
+    if not wall_strikes(xs, ys, floored, ppt, layer_height, line_width):
+        return None
+    def strikes(zs):
+        return wall_strikes(xs, ys, zs, ppt, layer_height, line_width)
+
+    was, anew = floored, False
+    done = raise_off_plastic(xs, ys, floored, ppt, layer_height, line_width,
+                             closing, layer_height)
+    if done is None or strikes(done[0]):
+        # Whichever stays closer to the design.
+        new = rest_on_plastic(xs, ys, raw, ppt, layer_height, line_width,
+                              surface_z, closing, asked)
+        off = max(abs(a - b) for a, b in zip(new[0], raw))
+        done = raise_off_plastic(xs, ys, floored, ppt, layer_height,
+                                 line_width, closing, off)
+        if done is None or strikes(done[0]):
+            was, anew, done = raw, True, new
+    zs, gaps = done
+    moved = [abs(a - b) for a, b in zip(zs, was)]
+    # A point further off than the whole height of the asked waves is no longer
+    # a flattened wave, it is another object.
+    swing = max(max(raw[k:k + ppt]) - min(raw[k:k + ppt])
+                for k in range(0, len(raw), ppt))
+    if max(moved) > swing or anew and strikes(zs):
+        raise ValueError(
+            "The waves of this wall run into plastic already printed, because "
+            "the wall moves sideways too fast under them. Reduce twist, lean, "
+            "point edits, wave height or the number of waves.")
+    return SettledWall(zs, gaps, sum(d > 1e-6 for d in moved), max(moved), anew)
+
+
 def apply_z_floor(pts: list[PathPoint], ppt: int, layer_height: float,
-                  bed_z: float | None = None) -> int:
-    """Apply floor_z() to a wall polyline whose z is relative to the surface it
-    starts on, then recompute gap/tilt. Returns the number of raised points."""
+                  bed_z: float | None = None,
+                  line_width: float | None = None,
+                  ) -> tuple[int, SettledWall | None]:
+    """Apply floor_z(), then settle_wall(), to a wall polyline whose z is
+    relative to the surface it starts on, and recompute gap/tilt. Returns the
+    number of points floor_z() raised (0 when settle_wall() laid the wall out
+    anew) and what settle_wall() did."""
+    raw = [p.z for p in pts]
     raised = 0
     for i, p in enumerate(pts):
         z = floor_z(p.z, pts[i - ppt].z if i >= ppt else None, layer_height,
@@ -462,7 +866,18 @@ def apply_z_floor(pts: list[PathPoint], ppt: int, layer_height: float,
             raised += 1
     if raised:
         recompute_gap_tilt(pts, ppt)
-    return raised
+    settled = None
+    if line_width is not None:
+        settled = settle_wall(
+            [p.x for p in pts], [p.y for p in pts], raw, [p.z for p in pts],
+            ppt, layer_height, line_width, bed_z=bed_z)
+    if settled is not None:
+        if settled.anew:
+            raised = 0
+        for p, z in zip(pts, settled.zs):
+            p.z = z
+        recompute_gap_tilt(pts, ppt, settled.gaps)
+    return raised, settled
 
 
 def spiral_path(

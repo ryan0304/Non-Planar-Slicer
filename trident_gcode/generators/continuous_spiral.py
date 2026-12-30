@@ -11,7 +11,7 @@ from ..paths import (SpiralSpec, PathPoint, spiral_path, bounding_radius, circle
 from ..point_edit import (MaskSpec, ProtectionSpec, FFDSpec, SmoothSpec,
                           RadialPushSpec, apply_point_edits)
 from .base_fill import (layered_base_and_brim, brim_outer_radius, blend_layer_z,
-                        crowding_flow,
+                        crowding_flow, base_travel_index, travel_over,
                         skirt_points, skirt_outer_radius)
 
 
@@ -347,8 +347,13 @@ def build_continuous_spiral(
 
     # AFTER every modulation (waves, envelopes, zones, point edits): no turn
     # may sink into the one below, nor the first into the surface under it.
-    floored = apply_z_floor(pts, ppt, lh, bed_z=writer.min_print_z - wall_off)
+    floored, settled = apply_z_floor(
+        pts, ppt, lh, bed_z=writer.min_print_z - wall_off,
+        line_width=writer.line_width)
     writer.z_floor_events += floored
+    if settled is not None:
+        writer.z_settle_events += settled.moved
+        writer.z_settle_worst = max(writer.z_settle_worst, settled.worst)
 
     # Effective first-layer bead spacing: a bead extruded for the full nominal
     # layer height but squished into squish*lh spreads to ~line_width/squish
@@ -514,7 +519,11 @@ def build_continuous_spiral(
             writer.comment(
                 f"solid base ({base_layers} layers) + brim ({brim_loops} loops)")
             base_zs = blend_layer_z(base_seq, base_z, lh)
-            for (bx, by, k), bz, crowd in zip(base_seq, base_zs, base_flow):
+            hop = base_travel_index(base_layers, brim_loops, ppt)
+            for i, ((bx, by, k), bz, crowd) in enumerate(
+                    zip(base_seq, base_zs, base_flow)):
+                if i == hop:
+                    travel_over(writer, cx + bx, cy + by, bz, travel_z_clearance)
                 first = (k == 0)
                 writer.extrude_to(
                     cx + bx, cy + by, bz,
@@ -622,6 +631,7 @@ def build_continuous_spiral(
         "layer_height_clamp_events": writer.layer_height_clamp_events,
         "width_clamp_events": writer.width_clamp_events,
         "z_floor_events": floored,
+        "z_settle_events": settled.moved if settled is not None else 0,
         "loop_count": len(loop_sites),
         "bounds": writer.bounds,
     }

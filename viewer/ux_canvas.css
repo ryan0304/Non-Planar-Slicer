@@ -1,0 +1,289 @@
+/* ux_canvas.css - progress, result card, "before you print", toasts, playback.
+   Goes with ux_canvas.js. Tokens are those of style.css; --warn and --danger
+   appear only on a state of the G-code. */
+.uxc-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---- on the canvas: progress ---- */
+.uxc-prog {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  translate: -50% 0;
+  z-index: 8;
+  width: min(340px, calc(100% - 32px));
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+  background: rgba(24, 27, 32, .96);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+  font-family: var(--font-ui);
+}
+
+.uxc-prog-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.uxc-prog-bar { height: 6px; border-radius: 3px; overflow: hidden; background: var(--busy-track); }
+
+.uxc-prog-fill {
+  height: 100%;
+  background: var(--busy);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform .2s ease-out;
+}
+
+.uxc-prog-foot { display: flex; align-items: center; gap: 10px; min-height: 28px; }
+
+.uxc-prog-note {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.uxc-prog.is-error { border-left: 3px solid var(--danger); }
+.uxc-prog.is-error .uxc-prog-note { color: var(--ink); }
+.uxc-prog .btn { flex: none; min-height: 28px; }
+
+/* ---- on the canvas: toasts ---- */
+.uxc-toasts {
+  position: absolute;
+  bottom: calc(var(--overlay-bottom) + 4px);
+  left: 50%;
+  translate: -50% 0;
+  z-index: 9;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  pointer-events: none;
+}
+
+.uxc-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 6px 6px 14px;
+  background: var(--surface-raised);
+  border: 1px solid #454d57;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+  color: var(--ink);
+  font: 13px/1.4 var(--font-ui);
+  animation: uxc-in .18s ease-out;
+}
+
+@keyframes uxc-in {
+  from { opacity: 0; transform: translateY(8px); }
+}
+
+.uxc-toast-text { overflow-wrap: anywhere; }
+
+.uxc-toast-act,
+.uxc-link {
+  background: none;
+  border: 0;
+  cursor: pointer;
+  color: var(--accent-hover);
+  font: 600 13px var(--font-ui);
+}
+
+.uxc-toast-act { flex: none; min-height: 30px; padding: 0 10px; border-radius: var(--radius-sm); }
+.uxc-toast-act:hover { background: var(--line); }
+
+.uxc-x {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  color: var(--ink-muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.uxc-x:hover { color: var(--ink); background: var(--line); }
+
+.uxc-toast button:focus-visible,
+.uxc-prog button:focus-visible,
+.uxc-result button:focus-visible,
+.timeline button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---- viewer panel: the result ---- */
+.uxc-result {
+  margin: 14px 0 6px;
+  padding: 14px;
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.uxc-result.is-danger { border-color: var(--danger); }
+.uxc-result-title { margin: 0; font: 600 16px/1.3 var(--font-ui); color: var(--ink); }
+.uxc-result-file { margin-top: 2px; font-size: 12px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.uxc-figs { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 12px 0; }
+.uxc-figs dt { font-size: 11.5px; color: var(--ink-muted); }
+
+.uxc-figs dd {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.uxc-stale {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--warn);
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.uxc-stale .btn { min-height: 28px; }
+.uxc-result .gen-issues { margin: 0 0 12px; }
+.uxc-result .gen-issue { flex-wrap: wrap; }
+.uxc-result .gen-issue-text { flex: 1 1 100%; }
+.uxc-result .gen-issue-jump { min-height: 26px; }
+#mode-viewer #stats-group + .drop { margin-top: 12px; }
+.uxc-actions { display: grid; gap: 8px; }
+.uxc-actions #dl-btn { min-height: 40px; font-size: 14px; }
+.uxc-actions .btn { margin: 0; }
+.uxc-link { min-height: 28px; padding: 0 6px; justify-self: center; border-radius: var(--radius-sm); }
+.uxc-link:hover { text-decoration: underline; }
+.uxc-link[aria-expanded="true"] { color: var(--ink); }
+.uxc-pre { margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.uxc-pre h3 { margin: 0 0 8px; font: 600 14px var(--font-ui); color: var(--ink); }
+.uxc-pre ol { margin: 0; padding-left: 18px; display: grid; gap: 8px; }
+.uxc-pre li { font-size: 12.5px; line-height: 1.45; color: var(--ink); }
+.uxc-pre li::marker { color: var(--ink-muted); }
+.uxc-pre li b { display: block; }
+.uxc-pre li span { color: var(--ink-muted); }
+
+.uxc-pre-keep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+/* ---- playback and live readout ---- */
+.timeline #play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding: 0;
+}
+
+.machine-readout { overflow: visible; }
+.spark { border-radius: var(--radius-md) var(--radius-md) 0 0; }
+
+.uxc-hover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  translate: -50% 0;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font: 12px var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.telemetry-title,
+.readout-telemetry .stat span:first-child {
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.telemetry-toggle { min-width: 26px; min-height: 26px; }
+
+@media (max-width: 900px) {
+  .uxc-prog .btn,
+  .uxc-result .btn,
+  .uxc-result .gen-issue-jump,
+  .uxc-link,
+  .uxc-pre-keep,
+  .uxc-toast-act { min-height: 44px; }
+
+  .uxc-x { width: 44px; height: 44px; }
+  .uxc-pre-keep { font-size: 13px; }
+  .timeline button, .telemetry-toggle { min-width: 44px; min-height: 44px; }
+  .timeline { height: 48px; }
+  .telemetry-header { padding: 0 0 0 10px; }
+  .canvas-wrap.has-timeline { --overlay-bottom: 98px; }
+}
+
+@media (max-width: 560px) {
+  /* Slider first, its reading on a line of its own: side by side the slider
+     was left with no width at all. */
+  .timeline { height: auto; flex-wrap: wrap; gap: 0 8px; padding: 2px 8px 6px; }
+  .timeline input[type=range] { min-width: 0; height: 44px; }
+  .timeline select { width: 70px; flex: none; min-height: 32px; }
+  .tl-read { flex: 1 0 100%; min-width: 0; text-align: center; }
+  .canvas-wrap.has-timeline { --overlay-bottom: 118px; }
+  .uxc-prog { top: 8px; }
+  .telemetry-card { width: 160px; }
+
+  /* No room for both on a short canvas; the result card names the file. */
+  #gcode-title { visibility: hidden; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uxc-toast { animation: none; }
+  .uxc-prog-fill { transition: none; }
+}
+
+/* Small or zoomed window: an open readout scrolls inside itself and never
+   covers the playback bar. */
+@media (max-width: 900px) {
+  .canvas-wrap.has-timeline .telemetry-card {
+    max-height: calc(100% - var(--overlay-bottom, 100px) - 16px);
+    overflow-y: auto;
+  }
+}
+
+/* Short or narrow canvas: a smaller cube, and Measure beside it, not on it.
+   Measure keeps a place it was dragged to (inline style). */
+@media (max-width: 900px), (max-height: 560px) {
+  #navcube { width: 96px; height: 96px; left: 8px; }
+  .tool-rail { left: 112px; top: auto; bottom: calc(var(--overlay-bottom) + 8px); }
+  .telemetry-card.collapsed { width: auto; }
+}
+@media (max-height: 500px) {
+  #navcube { width: 72px; height: 72px; }
+  .tool-rail { left: 88px; }
+}

@@ -7,9 +7,10 @@ via their resampled polygon treated as ``r`` indexed by angle) gets paved with a
 gap-free radial spiral that never lifts the nozzle.
 
 The base fills the interior (centre <-> outline). The brim adds a few outward loops
-beyond the outline at the same Z. Chained brim -> base -> wall, the whole thing is a
-single unbroken path: the brim spirals inward to the outline, the base fills, and the
-last base pass ends exactly at the outline seam where the wall spiral begins.
+beyond the outline at the same Z. Printed brim -> base -> wall: the brim spirals inward
+to the outline, the base fills, and the last base pass ends exactly at the outline seam
+where the wall spiral begins. One unbroken bead, except that a base whose first disk
+starts at the centre is reached from the brim by a lifted travel (see base_travel_index).
 
 Everything here is produced centred on the origin (like ``spiral_path``); the caller
 adds the bed centre and the base Z.
@@ -135,7 +136,7 @@ def brim_points(
 
     ``outward`` False (default): spiral from the outermost ring inward, ending
     one bead outside the outline at ``start_theta``. True: start there and
-    spiral out (used when the brim prints after the base disks).
+    spiral out.
     Returns [] if ``loops`` <= 0.
     """
     if loops <= 0:
@@ -229,15 +230,17 @@ def layered_base_and_brim(
     (line_width / squish), so a squished first layer doesn't overlap and ooze —
     while upper disks use the nominal ``line_width``.
 
-    Print order and continuity (never a travel):
-      1. Base disks bottom-up, alternating sweep direction. Directions are chosen
+    Print order and continuity:
+      1. The brim (if any), spiralling inward at layer 0 and ending one bead
+         outside the outline. It must come FIRST: printed after the disks, the
+         nozzle has to come down from the top of the base beside its edge, and
+         the start of the brim ended up in the air.
+      2. Base disks bottom-up, alternating sweep direction. Directions are chosen
          so the LAST disk sweeps outward and ends ON the outline seam at
          ``start_theta`` — exactly where the wall spiral begins.
-      2. The brim (if any) then spirals outline -> outward at layer 0. The wall
-         hand-off crosses back over the brim as one thin extruded strand, which
-         tears away with the brim. With no base disks, the brim instead spirals
-         inward and ends one bead outside the outline, handing to the priming
-         loop / wall with a tiny radial step.
+    The brim hands to an inward first disk (or to the priming loop / wall with no
+    disks) with a tiny radial step. An outward first disk starts at the centre:
+    the caller must TRAVEL there, at the index base_travel_index() gives.
 
     ``base_style`` selects how each disk is paved: ``"spiral"`` (default) uses the
     outline-warped Archimedean spiral; ``"concentric"`` uses stacked closed rings
@@ -263,6 +266,10 @@ def layered_base_and_brim(
     disk_builder = (base_disk_concentric if base_style == "concentric"
                     else base_disk_points)
 
+    # Brim first: spiral inward, ending one bead outside the outline.
+    _extend(brim_points(radius_fn, s0, brim_loops,
+                        points_per_turn=points_per_turn,
+                        start_theta=start_theta, outward=False), 0)
     if base_layers > 0:
         # Disk k sweeps outward iff (base_layers-1-k) is even, so the final disk
         # always ends on the outline seam. Layer 0 uses the squished spacing.
@@ -272,17 +279,29 @@ def layered_base_and_brim(
             _extend(disk_builder(radius_fn, spacing,
                                  points_per_turn=points_per_turn,
                                  outward=outward, start_theta=start_theta), k)
-        # Brim after the disks: outline -> outward at layer 0.
-        _extend(brim_points(radius_fn, s0, brim_loops,
-                            points_per_turn=points_per_turn,
-                            start_theta=start_theta, outward=True), 0)
-    else:
-        # Brim only: spiral inward, ending one bead outside the outline.
-        _extend(brim_points(radius_fn, s0, brim_loops,
-                            points_per_turn=points_per_turn,
-                            start_theta=start_theta, outward=False), 0)
 
     return seq
+
+
+def base_travel_index(base_layers: int, brim_loops: int,
+                      points_per_turn: int) -> int | None:
+    """Index in layered_base_and_brim()'s path that must be reached by a
+    travel, not a bead: the centre, where the first disk starts after the brim
+    when the number of disks is odd. None when the path is unbroken."""
+    if brim_loops > 0 and base_layers > 0 and base_layers % 2 == 1:
+        return brim_loops * points_per_turn + 1
+    return None
+
+
+def travel_over(writer, x: float, y: float, z: float, clearance: float) -> None:
+    """Retract, lift, cross and come straight down at (x, y, z), primed."""
+    writer.retract()
+    x0, y0, z0 = writer.position
+    lift = min(max(z0, z) + clearance, writer.profile.z_max)
+    writer.travel(x0, y0, lift)
+    writer.travel(x, y, lift)
+    writer.travel(x, y, z)
+    writer.unretract()
 
 
 def crowding_flow(

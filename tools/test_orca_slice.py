@@ -7,7 +7,7 @@ style.
 
 Deliberately does NOT invoke the OrcaSlicer subprocess (slice_stl_to_gcode) --
 that requires a real installed binary and is exercised only by the optional
-tools/test_orca_live_integration.py, which skips when Orca isn't found. This
+tools/test_ui_engine.py --only orca, which skips when Orca isn't found. This
 script only proves the pure JSON-shape/derivation functions behave correctly
 for every PrinterProfile field they map, independent of whether Orca is
 installed.

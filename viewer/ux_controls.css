@@ -1,0 +1,262 @@
+/* =========================================================================
+   ux_controls.css -- left panel in Design mode: sliders, changed marks,
+   More settings, step bar, footer, shortcuts sheet, touch targets and the
+   phone layout. Loaded after style.css. Behaviour is in ux_controls.js.
+   ========================================================================= */
+
+/* ---- every control is at least 24 x 24 px ---- */
+.panel .drow input[type=number],
+.panel .drow select,
+.planar-panel .drow input[type=number],
+.planar-panel .drow select,
+.preset-bar select {
+  min-height: 26px;
+}
+.panel .btn,
+.planar-panel .btn { min-height: 26px; }
+#machine-bar .btn-icon,
+#filament-bar .btn-icon { min-width: 26px; min-height: 26px; }
+.panel .sec-toggle,
+.planar-panel .sec-toggle { min-height: 26px; box-sizing: border-box; }
+.panel .fm-info-btn,
+.planar-panel .fm-info-btn { width: 24px; height: 24px; margin: -5px -2px -5px 0; opacity: .85; }
+.panel input[type=radio],
+.planar-panel input[type=radio] { width: 24px; height: 24px; }
+.panel input[type=radio]::after,
+.planar-panel input[type=radio]::after { top: 6px; left: 6px; width: 10px; height: 10px; }
+.panel input[type=checkbox],
+.planar-panel input[type=checkbox] { width: 40px; height: 24px; }
+.panel input[type=checkbox]::after,
+.planar-panel input[type=checkbox]::after { top: 2px; left: 2px; width: 18px; height: 18px; }
+.panel input[type=checkbox]:checked::after,
+.planar-panel input[type=checkbox]:checked::after { transform: translateX(16px); }
+.planar-panel input[type=range] { height: 24px; }
+.cv-editor .cv-reset { min-height: 24px; padding: 0 6px; margin: -4px -6px -4px 0; }
+.gen-issue-jump { min-height: 26px; }
+.radio-inline { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; }
+
+/* ---- a setting: name, reset, box, slider underneath ---- */
+.panel .drow>span:first-child { flex: 1 1 auto; min-width: 0; white-space: normal; }
+.panel .drow.has-slider { flex-wrap: wrap; row-gap: 0; padding-top: 5px; }
+.panel .drow.has-slider>span:first-child { flex: 1 1 0; }
+.panel .drow.is-changed>span:first-child { color: var(--ink); }
+.panel .drow.has-slider input[type=number] { width: 68px; }
+.panel .drow select.wide-select { width: 168px; }
+.panel .drow:not(.has-slider)>.ux-reset:disabled { display: none; }
+
+.ux-reset {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--accent-hover);
+  font: 15px/1 var(--font-ui);
+  cursor: pointer;
+}
+.ux-reset:hover { background: var(--surface-raised); color: var(--ink); }
+.ux-reset:disabled { visibility: hidden; }
+
+.panel .drow input.ux-slider {
+  flex: 1 0 100%;
+  width: 100%;
+  height: 24px;
+  touch-action: pan-y;
+}
+.ux-slider[hidden] { display: none; }
+.ux-slider:disabled { opacity: .4; cursor: default; }
+/* the part of the track up to the thumb is filled */
+.drow input.ux-slider::-webkit-slider-runnable-track {
+  --rest: color-mix(in srgb, var(--ink-muted) 60%, var(--surface));
+  border-color: transparent;
+  background: linear-gradient(90deg, var(--accent) var(--at, 0%), var(--rest) var(--at, 0%)) border-box;
+}
+.drow input.ux-slider::-moz-range-progress { height: 4px; border-radius: var(--radius-pill); background: var(--accent); }
+
+/* ---- More settings ---- */
+.ux-more { color: var(--ink); text-transform: none; letter-spacing: 0; font: 600 12px var(--font-ui); flex-wrap: wrap; }
+.sec-toggle.ux-more { justify-content: flex-start; row-gap: 0; column-gap: 6px; border-left-color: var(--line); position: relative; padding-right: 28px; }
+.ux-more .sec-chevron { position: absolute; right: 6px; top: 6px; margin: 0; padding: 0; }
+#sec-head-more-print { margin-top: var(--sp-3); }
+.ux-more-count { color: var(--ink-muted); font-weight: 400; }
+.ux-more-changed { color: var(--accent-hover); font-weight: 600; }
+.ux-more-changed:empty { display: none; }
+.ux-more-what { flex: 1 0 100%; color: var(--ink-muted); font-size: 11px; font-weight: 400; }
+.ux-more[aria-expanded=true] .ux-more-what { display: none; }
+[id^="sec-body-"].ux-more-body { padding-left: 0; }
+.ux-more-body>.drow, .ux-more-body>.hint, .ux-more-body>.group { margin-left: var(--sp-3); }
+#pattern-rows-more, #loop-rows-more { margin-left: var(--sp-3); }
+
+.ux-all {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: var(--sp-4);
+  padding: 8px 0 4px 10px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+/* ---- search row ---- */
+.param-search { display: flex; gap: 6px; }
+.param-search input { min-width: 0; }
+.ux-help { flex: none; width: 32px; font-weight: 700; }
+
+/* ---- curves ---- */
+.ux-curve-bar { user-select: none; -webkit-user-select: none; display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+.ux-curve-bar .btn { width: 32px; padding: 0; font-size: 15px; }
+.ux-curve-say { color: var(--ink-muted); font-size: 11px; }
+.cv-editor canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+#amp-limit-hint { margin-top: 8px; }
+
+/* ---- steps ---- */
+.step-bar { position: sticky; top: -8px; z-index: 5; padding-top: 4px; }
+.step-panel { padding-bottom: 4px; }
+.step-panel.active { animation: none; }       /* ux_controls.js moves it, once */
+.param-search-results { z-index: 9; }
+
+/* ---- footer ---- */
+.step-nav { flex-wrap: wrap; }
+.step-nav .btn { min-height: 34px; }
+.step-nav #step-back, .step-nav #step-next { flex: 1 1 0; }
+.step-nav #footer-generate { flex: 2 1 0; padding: 7px 4px; }
+.step-nav.on-generate #step-next { display: none; }
+.step-nav.on-generate.gen-in-view #footer-generate { display: none; }
+#footer-generate[aria-disabled=true] {
+  background: var(--surface-raised);
+  border-color: var(--line);
+  color: var(--ink);
+  cursor: default;
+}
+.ux-footnote { flex: 1 0 100%; color: var(--ink); font-size: 11.5px; line-height: 1.4; }
+.ux-footnote:empty { display: none; }
+
+/* ---- shortcuts ---- */
+.ux-keys {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .75);
+}
+.ux-keys[hidden] { display: none; }
+.ux-keys-card {
+  width: min(440px, 92vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+}
+.ux-keys-top { display: flex; align-items: center; justify-content: space-between; }
+.ux-keys-top .btn { min-width: 32px; min-height: 32px; }
+.ux-keys h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.ux-keys h3 { margin: var(--sp-3) 0 4px; font-size: 12px; font-weight: 600; color: var(--ink-muted); }
+.ux-keys dl { display: grid; grid-template-columns: 158px 1fr; gap: 4px 12px; margin: 0 0 var(--sp-3); font-size: 12.5px; }
+.ux-keys dt { font-family: var(--font-mono); font-size: 11.5px; }
+.ux-keys dd { margin: 0; color: var(--ink-muted); }
+
+.splitter:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+
+.ux-sheet-row, .ux-planar-open, .ux-planar-close { display: none; }
+
+/* =========================================================================
+   Phone and tablet: model on top, controls in a sheet under it.
+   Same condition as `narrow` in ux_controls.js.
+   ========================================================================= */
+.mobile-note { display: none !important; }    /* everything it warned about now works by touch */
+
+@media (max-width: 600px), (max-width: 900px) and (min-height: 561px) {
+  .app-body>.canvas-wrap { order: -1; flex: 1 1 0; min-height: 0; }
+
+  .app-body>.panel,
+  .app-body>.planar-panel {
+    order: 1;
+    flex: 0 0 auto;
+    height: 52%;
+    overflow: visible;
+    position: relative;
+    z-index: 10;
+    border-top: 1px solid var(--line);
+    /* flat fill, not depth: covers the gap below while the sheet slides down */
+    box-shadow: 0 180px 0 var(--surface);
+  }
+  body[data-sheet=full] .app-body>.panel,
+  body[data-sheet=full] .app-body>.planar-panel { height: calc(100% - 160px); }
+  /* the small canvas left then belongs to the model */
+  body[data-sheet=full] #navcube, body[data-sheet=full] #tool-rail { visibility: hidden; }
+  body[data-sheet=peek] .app-body>.panel { height: auto; }
+  body[data-sheet=peek]:not(.ux-sheet-drag) .panel>.panel-scroll { display: none; }
+  body:not(.ux-planar) .app-body>.planar-panel,
+  body.ux-planar .app-body>.panel { display: none !important; }
+
+  .ux-sheet-row { display: flex; flex: 0 0 44px; align-items: stretch; position: relative; touch-action: none; border-bottom: 1px solid var(--line); }
+  .ux-setup, .ux-grip { border: 0; background: none; color: var(--ink); cursor: pointer; min-height: 44px; touch-action: none; }
+  .ux-setup { flex: 1 1 0; min-width: 0; padding: 0 8px 0 16px; text-align: left; font: 12px var(--font-ui); color: var(--ink-muted); }
+  .ux-setup-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ux-setup-text::before { content: '\25B8'; margin-right: 8px; color: var(--ink); }
+  .ux-setup[aria-expanded=true] .ux-setup-text::before { content: '\25BE'; }
+  .ux-grip { flex: 0 0 96px; }
+  .ux-grip-bar { display: block; width: 44px; height: 5px; margin: 0 auto; border-radius: 3px; background: var(--ink-muted); }
+  .ux-setup:focus-visible, .ux-grip:focus-visible { outline-offset: -2px; }
+
+  /* printer and filament fold into that row; their warnings never do */
+  body:not(.ux-setup-open) #machine-bar>.mb-row1,
+  body:not(.ux-setup-open) #mb-summary,
+  body:not(.ux-setup-open) #filament-bar { display: none; }
+  body:not(.ux-setup-open) #machine-bar { padding: 0; margin: 0; border: 0; background: none; }
+
+  .ux-planar-open:not([hidden]), .ux-planar-close { display: block; margin: 8px 0; }
+  .ux-planar-close.btn { width: calc(100% - 20px); margin: 8px 10px; }
+
+  /* thumbs */
+  .panel .btn, .planar-panel .btn, .step-nav .btn, .mode-btn, .step-item, .mb-combo-btn,
+  .panel .drow input[type=number], .panel .drow select, .planar-panel .drow input[type=number],
+  .planar-panel .drow select, .preset-bar select, .param-search input,
+  .panel .sec-toggle, .planar-panel .sec-toggle, .radio-inline, .ux-all, .panel label.row,
+  .gen-issue-jump, .cv-editor .cv-reset, .sil-mode-btn { min-height: 44px; }
+  #machine-bar .btn-icon, #filament-bar .btn-icon, .ux-help, .ux-curve-bar .btn { min-width: 44px; min-height: 44px; }
+  .ux-help { width: 44px; }
+  .panel .drow, .planar-panel .drow { min-height: 44px; font-size: 13px; }
+  .panel .drow input, .panel .drow select, .planar-panel .drow input, .planar-panel .drow select,
+  .param-search input, .preset-bar select { font-size: 16px; }        /* smaller makes iOS zoom in */
+  .hint, .ux-all, .ux-footnote { font-size: 12px; }
+  .panel .fm-info-btn, .planar-panel .fm-info-btn { width: 44px; height: 44px; margin: -10px -8px; }
+  .ux-more .sec-chevron { top: 14px; }
+  .param-search-item { min-height: 44px; }
+
+  /* one line per setting; the reset keeps its place so the slider never shifts */
+  .panel .drow.has-slider { display: grid; grid-template-columns: minmax(84px, 30%) 1fr 32px 68px; gap: 6px; padding: 2px 0; }
+  .panel .drow.has-slider>.ux-slider { grid-row: 1; grid-column: 2; height: 44px; }
+  .panel .drow.has-slider>.ux-reset { grid-row: 1; grid-column: 3; }
+  .panel .drow.has-slider>input[type=number] { grid-row: 1; grid-column: 4; width: 68px; }
+  .ux-reset { width: 32px; height: 44px; }
+
+  .step-nav { padding: 8px 12px; }
+  .step-bar { box-shadow: 0 1px 0 var(--line); }
+}
+
+/* A phone on its side has no height to stack in: panel beside the model. */
+@media (min-width: 601px) and (max-width: 900px) and (max-height: 560px) {
+  .app-body { flex-direction: row; }
+  .app-body>.panel, .app-body>.planar-panel { flex: 0 0 300px; width: 300px; border-top: 0; }
+  .app-body>.canvas-wrap { min-height: 0; flex: 1 1 0; }
+}
+
+/* On-screen keyboard open: the space goes to the setting being typed. */
+@media (max-height: 460px) {
+  .step-bar { position: static; }
+}
+
+/* a step slides in by a few px; never a scrollbar for that */
+.panel>.panel-scroll { overflow-x: hidden; }

@@ -47,6 +47,10 @@ def _print_risks(analysis, writer) -> None:
         print(f"  WARNING         : {writer.z_floor_events} wall points were raised so "
               f"no turn sinks into the plastic under it (the shape differs from "
               f"the one requested)")
+    if writer.z_settle_events:
+        print(f"  WARNING         : {writer.z_settle_events} wall points were printed up to "
+              f"{writer.z_settle_worst:.1f} mm higher or lower than asked, or the waves "
+              f"would have run into the turn below")
     for issue in analysis.issues:
         print(f"  WARNING         : {issue}")
 
@@ -359,6 +363,30 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {flag} must be a number greater than 0, got {value!r}",
                   file=sys.stderr)
             return 1
+    # Smallest usable value of the rest; these used to end in a traceback, or in
+    # a file built from a NaN or a negative bead.
+    least = dict(radius=0, height=0, nozzle=0, line_width=0, print_speed=0,
+                 first_layer_speed=0, nozzle_temp=0, first_layer_squish=0,
+                 first_layer_flow=0, first_layer_spacing_factor=0, stl_scale=0,
+                 surface_scale=0, surface_wavelength=0)
+    at_least = dict(points_per_turn=3, stl_points=3, base_layers=0, brim=0, bed_temp=0)
+    for name, value in sorted(vars(args).items()):
+        flag = "--" + name.replace("_", "-")
+        if isinstance(value, float) and not math.isfinite(value) and name != "z_amp":
+            print(f"ERROR: {flag} is not a finite number: {value!r}", file=sys.stderr)
+            return 1
+        if value is None or not (name in least or name in at_least):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            print(f"ERROR: {flag} must be a number, got {value!r}", file=sys.stderr)
+            return 1
+        if name in least and value <= 0:
+            print(f"ERROR: {flag} must be greater than 0, got {value!r}", file=sys.stderr)
+            return 1
+        if name in at_least and value < at_least[name]:
+            print(f"ERROR: {flag} must be at least {at_least[name]}, got {value!r}",
+                  file=sys.stderr)
+            return 1
     z_amp_max = profile.z_amp_max
     if args.z_amp is None:
         args.z_amp = min(0.8, z_amp_max)
@@ -397,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             fs = FilamentSettings.from_orca(args.filament)
         except KeyError as e:
-            print(f"ERROR: {e}", file=sys.stderr)
+            print(f"ERROR: {e.args[0]}", file=sys.stderr)
             return 1
         fil_kwargs.update(fs.writer_kwargs())
         print(f"Imported OrcaSlicer filament: {fs.name}")

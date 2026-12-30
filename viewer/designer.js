@@ -60,8 +60,8 @@
   // Push this browser's saved printers back into the server session. Resolves
   // even on failure -- a replay that cannot reach the server must not stop
   // the app from loading with its built-in printers.
-  function replayStoredPrinters(){
-    var stored = loadStoredPrinters();
+  function replayStoredPrinters(only){
+    var stored = only || loadStoredPrinters();
     if(!stored.length) return Promise.resolve(null);
     return apiFetch('/api/printer/session', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -78,6 +78,16 @@
               + lines.join('\n'));
       }
       return j;
+    }).catch(function(){ return null; });
+  }
+  // The server forgets custom printers when it restarts (or sleeps) while this
+  // page stays open. Sends back only the ones it lacks; always resolves.
+  function ensureStoredPrinters(){
+    if(!loadStoredPrinters().length) return Promise.resolve(null);
+    return apiFetch('/api/printers').then(function(r){ return r.json(); }).then(function(j){
+      var has = {};
+      (j.printers || []).forEach(function(p){ has[p.key] = 1; });
+      return replayStoredPrinters(loadStoredPrinters().filter(function(p){ return p && !has[p.key]; }));
     }).catch(function(){ return null; });
   }
 
@@ -366,6 +376,15 @@
   // tell "user changed this" apart from "this just happens to have a value".
   var DEFAULT_DESIGN = JSON.parse(JSON.stringify(design));
 
+  // ---- hooks for ux_controls.js (sliders, changed marks, footer) ----------
+  // Read-only look at one field: what it is now and what it ships as.
+  window.__designPeek = function(field){
+    return { value: design[field], def: DEFAULT_DESIGN[field] };
+  };
+  // "Something the panel shows may have changed." ux_controls.js collects these
+  // and repaints once per tick; without that file this does nothing.
+  function uxSync(){ if(window.UX && window.UX.syncControls) window.UX.syncControls(); }
+
   // Every design field backed by a real <select> whose options are a fixed
   // enum, paired with its actual valid values (mirrors each <select>'s own
   // <option>s in viewer/index.html -- keep these two in sync if either
@@ -640,13 +659,14 @@
   //   filament              auto-picked from the server's filament list
   //   loop_row / loop_up    clamped down to the printer's z_amp_max (0.65 and
   //                         0.95 on a Trident, against 2.5/3.5 shipped)
+  //   loop_per_turn         its field's minimum is 1, the shipped default 0
   //   point_ffd_grid        structural: null becomes a zeroed grid
   // Trade-off worth knowing: a session whose ONLY change was one of these
   // won't prompt. That errs toward not nagging, and costs nothing -- the
   // design is still restored exactly as it was before this dialog existed.
   var RESTORE_IGNORED_KEYS = {
     printer: 1, bed_center: 1, filament: 1,
-    loop_row: 1, loop_up: 1, point_ffd_grid: 1
+    loop_row: 1, loop_up: 1, loop_per_turn: 1, point_ffd_grid: 1
   };
   // Which of the two "Use this STL as" modes sends the mesh to OrcaSlicer as a
   // real SOLID (mesh_base_id) rather than tracing its outline (mesh_id):
@@ -732,14 +752,43 @@
     // histPre, not histRunKey, but keeping this ordering matches
     // persistDesign's own "close the previous run before opening the next
     // one" sequencing.
+    // Moved and put back where it was: nothing to undo, so no entry that would
+    // make the next Ctrl+Z look dead.
+    if(histRunKey !== null && undoStack[undoStack.length - 1] === lastSnap){
+      undoStack.pop();
+      histPre = null;
+      updateHistButtons();
+    }
     histFinish(lastSnap);
     histRunKey = null;
     if(histRunTimer){ clearTimeout(histRunTimer); histRunTimer = null; }
   }
+  // The box with text the user has typed but not yet left or confirmed.
+  var typing = null;
+  document.addEventListener('input', function(e){
+    if(e.isTrusted && e.target.type === 'number') typing = e.target;
+  }, true);
+  document.addEventListener('change', function(e){ if(e.target === typing) typing = null; }, true);
+  // The same number typed again fires no `change`: Enter and leaving end it too.
+  document.addEventListener('keydown', function(e){
+    if(e.key === 'Enter' && e.target === typing){ typing = null; endHistRun(); }
+  }, true);
+  document.addEventListener('focusout', function(e){ if(e.target === typing){ typing = null; endHistRun(); } }, true);
+  // Is Ctrl+Z the browser's own (text being typed) rather than ours? A slider,
+  // a tick, a list and a confirmed number have no text undo of their own.
+  function ownsUndo(el){
+    if(!el || !/^(INPUT|TEXTAREA)$/.test(el.tagName)) return false;
+    if(/^(range|checkbox|radio|button|submit|file|color)$/.test(el.type)) return false;
+    if(el.type === 'number' && el.closest('#design-group, #planar-panel')) return el === typing;
+    return true;
+  }
   function armHistRun(key){
     histRunKey = key;
     if(histRunTimer) clearTimeout(histRunTimer);
-    histRunTimer = setTimeout(endHistRun, HIST_IDLE_MS);
+    // A slider still held down is one drag, however long the hand rests.
+    histRunTimer = setTimeout(function(){
+      if(window.__histHold || window.__silDragActive || typing) armHistRun(key); else endHistRun();
+    }, HIST_IDLE_MS);
   }
   // Letting go of the pointer ends a manipulation, whatever was being
   // manipulated -- slider, curve canvas or cage handle. Registered on the
@@ -760,6 +809,7 @@
   // Stale-gcode tracking: generatedKey records WHAT the loaded G-code was
   // generated from, so undoing back to it clears the badge again.
   var generatedKey = null;
+  var uxc = (window.UX && window.UX.canvas) || null;   // ux_canvas.js: easing, progress, result card
 
   function designKey(){
     var m = (typeof meshState !== 'undefined' && meshState && meshState.mesh_id)
@@ -767,7 +817,16 @@
          (document.getElementById('mesh-scale') || {}).value,
          (document.getElementById('mesh-lh') || {}).value].join(':')
       : '';
-    return JSON.stringify(design) + '|' + m;
+    // A custom printer or filament can be edited under the same key.
+    var own = '';
+    if(String(design.printer).indexOf('custom_') === 0){
+      own += JSON.stringify(loadStoredPrinters().filter(function(p){ return p && p.key === design.printer; })
+        .map(function(p){ return p.profile; }));
+    }
+    if(String(design.filament).indexOf('custom_') === 0){
+      own += JSON.stringify(loadCustomFilaments().filter(function(c){ return c.key === design.filament; }));
+    }
+    return JSON.stringify(design) + '|' + m + '|' + own;
   }
 
   function updateStaleBadge(){
@@ -776,6 +835,7 @@
     if(badge) badge.style.display = stale ? 'block' : 'none';
     var btn = document.getElementById('gen-btn');
     if(btn) btn.classList.toggle('stale', stale);
+    if(uxc) uxc.outdated(stale);
   }
 
   // `coalesceKey` (optional): a stable id for the control being edited. Passing
@@ -836,18 +896,28 @@
     updateHistButtons();
     updateStaleBadge();
     updateActiveSummary();
+    uxSync();
     try { localStorage.setItem('design-state', snap); } catch(e){}
   }
 
   function restoreSnapshot(snap){
     try {
-      var s = JSON.parse(snap);
+      var s = JSON.parse(snap), here = design.printer, gone = null;
       for(var k in s){ if(s.hasOwnProperty(k)) design[k] = s[k]; }
+      // Its profile was deleted since: keep the machine whose limits are on screen.
+      if(design.printer !== here && PRINTER_BEDS[here] && !PRINTER_BEDS[design.printer]){
+        gone = design.printer;
+        design.printer = here;
+      }
       histSuppress = true;
       previewArmed = true;             // undo/redo is a real user interaction
       applyDesignToUI();               // refreshes controls + persists + preview
       histSuppress = false;
-      lastSnap = snap;
+      // The design as it now is: what is derived on the way in (an empty grid
+      // filled, say) is no edit. With `snap` itself the next value typed, even
+      // the same one, left an empty undo step and threw the redo steps away.
+      lastSnap = JSON.stringify(design);
+      if(gone) showDesignNotice('Printer "' + gone + '" was deleted, so the selected printer was kept.');
       updateHistButtons();
     } catch(e){
       histSuppress = false;
@@ -1138,10 +1208,17 @@
 
   document.addEventListener('keydown', function(e){
     // Leave native text-field undo alone while typing in an input.
-    var tag = e.target && e.target.tagName;
-    if(tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if(ownsUndo(e.target)) return;
     var mod = e.ctrlKey || e.metaKey;
     if(!mod) return;
+    // These cover the design and are not about it: nothing may change behind them.
+    if(['printer-modal', 'session-modal'].some(function(id){
+      var m = document.getElementById(id);
+      return m && m.style.display !== 'none';
+    })){
+      if(/^[zy]$/i.test(e.key)) e.preventDefault();     // Chrome's own undo would reach a field behind it
+      return;
+    }
     if(e.key === 'z' || e.key === 'Z'){
       e.preventDefault();
       if(e.shiftKey) doRedo(); else doUndo();
@@ -1168,11 +1245,21 @@
   }
 
   var previewArmed = false;
-  var previewTimer = null;
+  var previewTimer = null, previewSince = 0;
+  var previewCost = 0;        // ms the last draft took
   function schedulePreview(){
     if(!previewArmed) return;
-    if(previewTimer) clearTimeout(previewTimer);
+    var now = performance.now();
+    // Under the pointer the draft follows the hand, as fast as this machine can
+    // draw one. Otherwise (typing, keys) it waits for a 100 ms pause, but not
+    // for ever, and on a slow machine it draws at most a third of the time.
+    var follow = !!(uxc && uxc.pressed());
+    if(previewTimer){ if(follow) return; clearTimeout(previewTimer); } else previewSince = now;
+    var wait = follow ? Math.max(16, previewCost)
+      : Math.max(0, Math.min(100, previewSince + Math.max(120, 3 * previewCost) - now));
     previewTimer = setTimeout(function(){
+      previewTimer = null;
+      var t0 = performance.now();
       if(typeof generatePreview === 'function' && typeof window.showPreview === 'function'){
         var pts = generatePreview(design, effectiveBaseSpec());
         if(pts && pts.length > 0){
@@ -1192,7 +1279,8 @@
         // anything it had to cut. No-op for every non-fabric design.
         refreshLoopFabricNote();
       }
-    }, 100);
+      previewCost = performance.now() - t0;
+    }, wait);
   }
 
   // Arm the draft preview on the first real user interaction with any design
@@ -1208,9 +1296,11 @@
       g.addEventListener(ev, function(){ previewArmed = true; }, true);
     });
     // Curve editors drag with the mouse without firing change/input.
-    g.addEventListener('mousedown', function(e){
-      if(e.target && e.target.tagName === 'CANVAS') previewArmed = true;
-    }, true);
+    ['mousedown', 'touchstart', 'keydown', 'click'].forEach(function(ev){
+      g.addEventListener(ev, function(e){
+        if(e.target && e.target.closest && e.target.closest('.cv-editor')) previewArmed = true;
+      }, { capture: true, passive: true });
+    });
   });
 
   // ---- resizable splitter -------------------------------------------------
@@ -1371,8 +1461,9 @@
 
     function activate(name){
       if(STEPS.indexOf(name) < 0) name = 'model';
-      current = name;
       var idx = STEPS.indexOf(name);
+      var dir = idx - STEPS.indexOf(current);
+      current = name;
       items.forEach(function(btn){
         var i = STEPS.indexOf(btn.dataset.step);
         btn.classList.toggle('active', btn.dataset.step === name);
@@ -1393,6 +1484,7 @@
         if(typeof ampEditor !== 'undefined' && ampEditor) ampEditor.draw();
         if(typeof silEditor !== 'undefined' && silEditor) silEditor.draw();
       }
+      if(window.UX && window.UX.onStep) window.UX.onStep(name, dir);
     }
     items.forEach(function(btn){
       btn.addEventListener('click', function(){ activate(btn.dataset.step); });
@@ -1493,6 +1585,16 @@
     }
   }
 
+  // Open or close a section without remembering it; no `open` = back to the
+  // remembered state. For ux_controls.js ("Always show all settings", Tab).
+  window.__section = function(key, open){
+    var sec = sectionsByKey[key];
+    if(sec) setSectionOpen(sec, open === undefined ? !!sectionState[key] : open, true);
+  };
+
+  registerSection('more-model', document.getElementById('sec-head-more-model'), document.getElementById('sec-body-more-model'), false);
+  registerSection('more-texture', document.getElementById('sec-head-more-texture'), document.getElementById('sec-body-more-texture'), false);
+  registerSection('more-print', document.getElementById('sec-head-more-print'), document.getElementById('sec-body-more-print'), false);
   registerSection('shape', document.getElementById('sec-head-shape'), document.getElementById('sec-body-shape'), true);
   registerSection('asymmetry', document.getElementById('sec-head-asymmetry'), document.getElementById('sec-body-asymmetry'), false);
   // Open by default, unlike Asymmetry above -- these rows (Bottom, Base
@@ -1500,15 +1602,17 @@
   // hybrid planar base) used to be buried INSIDE that collapsed section, so
   // the settings that decide whether a print sticks to the plate could not
   // be found without expanding a heading named for lean and ovality.
+  // (Bottom: Solid/Open now sits with the shape itself, always on screen; the
+  // rest is under More settings, whose heading names what it holds.)
   registerSection('base', document.getElementById('sec-head-base'), document.getElementById('sec-body-base'), true);
   registerSection('importstl', document.getElementById('sec-head-importstl'), document.getElementById('import-panel'), false);
   registerSection('silhouette', document.getElementById('sec-head-silhouette'), document.getElementById('sec-body-silhouette'), false);
-  registerSection('zwaves', document.getElementById('sec-head-zwaves'), document.getElementById('sec-body-zwaves'), false);
+  registerSection('zwaves', document.getElementById('sec-head-zwaves'), document.getElementById('sec-body-zwaves'), true);
   registerSection('texturepattern', document.getElementById('sec-head-texturepattern'), document.getElementById('sec-body-texturepattern'), true);
   registerSection('cooling', document.getElementById('sec-head-cooling'), document.getElementById('sec-body-cooling'), true);
   // No 'printer' section anymore -- the printer now lives in the always-on
   // #machine-bar, not a collapsible group (see B.1 in the machine-limits spec).
-  registerSection('printstats', document.getElementById('sec-head-printstats'), document.getElementById('sec-body-printstats'), true);
+  registerSection('printstats', document.getElementById('sec-head-printstats'), document.getElementById('sec-body-printstats'), false);
   registerSection('display', document.getElementById('sec-head-display'), document.getElementById('sec-body-display'), true);
   // Right-hand Planar base bar (#planar-panel): same collapsible-heading
   // treatment as every other section above, so it reads as part of the same
@@ -1893,8 +1997,9 @@
       var ntv = parseFloat(nozzleT.value);
       if(!isNaN(ntv) && ntv > meta.max_nozzle_temp){
         nozzleT.value = meta.max_nozzle_temp;
-        design.nozzle_temp = meta.max_nozzle_temp;
-        changed++;
+        // Only a value the user set: a material default is limited by the server,
+        // and must not follow the user to the next printer or filament.
+        if(design.nozzle_temp != null){ design.nozzle_temp = meta.max_nozzle_temp; changed++; }
       }
     }
     var bedT = document.getElementById('d-bedtemp');
@@ -1903,8 +2008,9 @@
       var btv = parseFloat(bedT.value);
       if(!isNaN(btv) && btv > meta.max_bed_temp){
         bedT.value = meta.max_bed_temp;
-        design.bed_temp = meta.max_bed_temp;
-        changed++;
+        // Only a value the user set: a material default is limited by the server,
+        // and must not follow the user to the next printer or filament.
+        if(design.bed_temp != null){ design.bed_temp = meta.max_bed_temp; changed++; }
       }
     }
 
@@ -1970,6 +2076,7 @@
     // /api/printers load both funnel through, so the inputs' own "max" can
     // never drift from whichever printer is actually selected.
     syncPlanarSpeedMax();
+    uxSync();   // the sliders take their ends from the same min/max
 
     return changed;
   }
@@ -2113,11 +2220,19 @@
   // lesser of 320px and whatever room is actually available, so the list
   // itself never runs off-screen even in the direction it opens toward.
   // Recomputed on resize while open.
+  // Room is measured inside the scrolling panel, which cuts the list off: on a
+  // phone it is only the lower half of the window.
+  function comboRoom(btn){
+    var r = btn.getBoundingClientRect(), box = btn.closest('#panel-scroll');
+    var p = box ? box.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    return { above: r.top - Math.max(0, p.top) - 8,
+             below: Math.min(window.innerHeight, p.bottom) - r.bottom - 8 };
+  }
   function positionPrinterCombo(){
     if(!printerComboOpenState) return;
-    var btnRect = printerComboBtn.getBoundingClientRect();
-    var spaceBelow = window.innerHeight - btnRect.bottom - 8;
-    var spaceAbove = btnRect.top - 8;
+    var room = comboRoom(printerComboBtn);
+    var spaceBelow = room.below;
+    var spaceAbove = room.above;
     var openUp = spaceAbove > spaceBelow;
     var avail = Math.max(60, openUp ? spaceAbove : spaceBelow);
     printerComboList.style.maxHeight = Math.min(320, avail) + 'px';
@@ -2230,7 +2345,7 @@
   // and still valid after the refetch, becomes the new selection (used right
   // after a save); otherwise the previous design.printer is kept if it still
   // exists, falling back to the server default (used after a delete).
-  function loadPrinterOptions(preferKey){
+  function loadPrinterOptions(preferKey, boot){
     return apiFetch('/api/printers').then(function(r){ return r.json(); }).then(function(j){
       printerComboList.innerHTML = '';
       printerComboOptions = [];
@@ -2295,7 +2410,9 @@
       applyPrinterCaps();
       updatePrinterMeta();
       updateMachineSummary();
+      if(boot) histSuppress = true;      // the page settling in is not an edit to undo
       persistDesign();
+      if(boot) histSuppress = false;
       schedulePreview();
       return j;
     });
@@ -2306,7 +2423,7 @@
     // asking before the replay lands would show the built-ins alone and
     // reset design.printer away from the user's custom machine.
     replayStoredPrinters()
-      .then(function(){ return loadPrinterOptions(); })
+      .then(function(){ return loadPrinterOptions(null, true); })
       .catch(function(){ /* keep static option, if any */ });
 
     printerComboBtn.addEventListener('click', function(){
@@ -2426,7 +2543,16 @@
     var pmDebounceTimer = null;
     var deleteConfirming = false;
 
+    // Answers still on their way belong to a dialog that is gone.
+    var pmParseEnd = null;
+    function dropAnswers(){
+      pmSeq++;
+      pmParseSeq++;
+      if(pmParseEnd){ pmParseEnd(null); pmParseEnd = null; }
+      if(pmDebounceTimer){ clearTimeout(pmDebounceTimer); pmDebounceTimer = null; }
+    }
     function resetState(){
+      dropAnswers();
       pmState = {
         mode: 'add', key: null, detectedFormat: null, sourceFile: null,
         profile: null, fields: [], issues: [], strippedGcode: [], stage: 'drop'
@@ -2438,6 +2564,9 @@
       hideParseError();
       fileInput.value = '';
       allowRawEl.checked = false;
+      strippedList.style.display = repairedList.style.display = 'none';
+      strippedToggle.setAttribute('aria-expanded', 'false');
+      repairedToggle.setAttribute('aria-expanded', 'false');
       saveBtn.textContent = 'Next';
       saveBtn.disabled = true;
       saveBtn.title = '';
@@ -2457,7 +2586,7 @@
     }
     function closeModal(){
       modal.style.display = 'none';
-      if(pmDebounceTimer){ clearTimeout(pmDebounceTimer); pmDebounceTimer = null; }
+      dropAnswers();
       addBtn.focus();
     }
 
@@ -2510,8 +2639,9 @@
       }
       // Sequence guard: two rapid drops must let only the LATER one win,
       // same pattern as runRevalidate()'s pmSeq below.
-      var mySeq = ++pmParseSeq;
-      var end = beginBusy(null, dropStatusEl, 'Parsing ' + file.name + '...');
+      dropAnswers();
+      var mySeq = pmParseSeq;
+      var end = pmParseEnd = beginBusy(null, dropStatusEl, 'Parsing ' + file.name + '...');
       var reader = new FileReader();
       reader.onload = function(e){
         if(mySeq !== pmParseSeq) return; // superseded before the request even went out
@@ -2603,6 +2733,7 @@
       cancelBtn.style.display = '';
       if (deleteBtn) deleteBtn.style.display = (pmState.mode === 'edit' && pmState.key) ? '' : 'none';
       snapshotProvenance();
+      pmState.removedAtImport = (pmState.strippedGcode || []).slice();
       renderFields();
       refreshFromState();
       nameInput.focus();
@@ -2924,15 +3055,19 @@
       if(input) input.focus();
     }
 
+    // Lines taken out of the file stay listed: a later check only sees the text
+    // that is left, and would call it clean. "Keep them" is offered for lines the
+    // user typed here, which are still at hand, and as long as it is ticked.
     function renderStripped(){
-      var names = pmState.strippedGcode || [];
-      if(!names.length){ strippedBlock.style.display = 'none'; return; }
+      var now = pmState.strippedGcode || [];
+      var names = (pmState.removedAtImport || []).filter(function(l){ return now.indexOf(l) < 0; }).concat(now);
+      var keep = allowRawEl.checked, can = keep || !!pmState.beforeStrip;
+      if(!names.length && !can){ strippedBlock.style.display = 'none'; return; }
       strippedBlock.style.display = '';
+      allowRawEl.closest('label').style.display = can ? '' : 'none';
       strippedCount.textContent = names.length;
       strippedList.innerHTML = '';
-      strippedList.style.display = 'none';
-      strippedToggle.setAttribute('aria-expanded', 'false');
-      var reasons = {};
+      var reasons = pmState.stripReasons = pmState.stripReasons || {};
       (pmState.issues || []).forEach(function(i){
         var m = /^removed '([^']+)': (.+)$/.exec(i.message);
         if(m) reasons[m[1]] = m[2];
@@ -2968,8 +3103,6 @@
       repairedBlock.style.display = '';
       repairedCount.textContent = lines.length;
       repairedList.innerHTML = '';
-      repairedList.style.display = 'none';
-      repairedToggle.setAttribute('aria-expanded', 'false');
       lines.forEach(function(line){
         var li = document.createElement('li');
         li.textContent = line.trim();
@@ -3017,24 +3150,42 @@
     }
 
     function scheduleRevalidate(){
+      pmSeq++;          // an answer about the text before this edit would undo it
       if(pmDebounceTimer) clearTimeout(pmDebounceTimer);
       pmDebounceTimer = setTimeout(runRevalidate, 350);
     }
     function runRevalidate(){
       var mySeq = ++pmSeq;
       var body = { profile: collectProfileFromForm(), allow_raw_gcode: !!allowRawEl.checked };
+      if(body.allow_raw_gcode) pmState.beforeStrip = null;
       apiFetch('/api/printer/validate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
       }).then(function(r){ return r.json(); }).then(function(j){
         if(mySeq !== pmSeq) return; // a newer request already landed -- drop this stale one
+        var sent = [body.profile.start_gcode, body.profile.end_gcode], shownList = pmState.strippedGcode;
         applyServerResult(j);
+        if((j.stripped_gcode || []).length){
+          pmState.beforeStrip = sent;
+          pmState.afterStrip = [j.profile.start_gcode, j.profile.end_gcode];
+        } else if(pmState.beforeStrip){
+          // The text the lines were taken out of: still true, and still undoable.
+          if(sent.join('\0') === pmState.afterStrip.join('\0')) pmState.strippedGcode = shownList;
+          else pmState.beforeStrip = null;
+        }
         refreshFromState();
       }).catch(function(){ /* transient network error -- keep last known state */ });
     }
     if(nameInput) nameInput.addEventListener('input', scheduleRevalidate);
     if(startGcodeEl) startGcodeEl.addEventListener('input', scheduleRevalidate);
     if(endGcodeEl) endGcodeEl.addEventListener('input', scheduleRevalidate);
-    if(allowRawEl) allowRawEl.addEventListener('change', scheduleRevalidate);
+    if(allowRawEl) allowRawEl.addEventListener('change', function(){
+      if(allowRawEl.checked && pmState.beforeStrip){       // put back what was taken out
+        [startGcodeEl, endGcodeEl].forEach(function(ta, i){
+          if(ta.value === pmState.afterStrip[i]) ta.value = pmState.beforeStrip[i];
+        });
+      }
+      scheduleRevalidate();
+    });
     if(clearanceInput) clearanceInput.addEventListener('input', scheduleRevalidate);
 
     // ---- next / save ----------------------------------------------------
@@ -3048,6 +3199,8 @@
         return;
       }
       saveBtn.disabled = true;
+      if(pmDebounceTimer){ clearTimeout(pmDebounceTimer); pmDebounceTimer = null; }
+      pmSeq++;          // the save checks everything itself; its answer is the one to show
       var body = {
         profile: collectProfileFromForm(),
         allow_raw_gcode: !!allowRawEl.checked,
@@ -3061,8 +3214,13 @@
         }
       };
       if(pmState.mode === 'edit' && pmState.key) body.key = pmState.key;
-      apiFetch('/api/printer/save', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      var asked = pmState;
+      // First whatever the server lost: it picks a free key, and must know
+      // the ones this browser already uses.
+      ensureStoredPrinters().then(function(){
+        return apiFetch('/api/printer/save', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
       }).then(function(r){
         return r.json().then(function(j){ return { status: r.status, body: j }; });
       }).then(function(res){
@@ -3072,18 +3230,21 @@
           // report that explains it lives in the review stage, so send the
           // user back there to see it rather than leaving them stranded on
           // the clearance screen with no visible error.
-          pmState.issues = res.body.issues || pmState.issues;
+          if(asked !== pmState || modal.style.display === 'none') return;
+          pmState.issues = res.body.issues ||
+            [{ severity: 'error', field: null, message: res.body.error || 'The server refused this printer.' }];
           backToReviewStage();
-          refreshFromState();
+          renderReport();                 // not the fields: they hold what was typed
+          updateSaveButtonState();
           return;
         }
         // Mirror the server's OWN validated profile, not the form snapshot:
         // validation clamps and repairs values, and storing the pre-clamp
         // version would replay something the server never accepted.
         upsertStoredPrinter(res.body.key, res.body.profile, res.body.meta);
-        return loadPrinterOptions(res.body.key).then(function(){ closeModal(); });
+        return loadPrinterOptions(res.body.key).then(function(){ if(asked === pmState) closeModal(); });
       }).catch(function(err){
-        alert('Save failed: ' + err);
+        alert('Save failed: ' + (err instanceof TypeError ? 'the server could not be reached.' : err));
         updateSaveButtonState();
       });
     });
@@ -3093,7 +3254,11 @@
       resetState();
       modal.style.display = 'flex';
       closeBtn.focus();
-      apiFetch('/api/printer?key=' + encodeURIComponent(key)).then(function(r){ return r.json(); }).then(function(j){
+      var mySeq = pmParseSeq;          // a file dropped meanwhile, or closing, wins
+      ensureStoredPrinters().then(function(){
+        return apiFetch('/api/printer?key=' + encodeURIComponent(key));
+      }).then(function(r){ return r.json(); }).then(function(j){
+        if(mySeq !== pmParseSeq) return;
         if(!j.ok){ alert('Could not load printer: ' + (j.error || 'unknown error')); closeModal(); return; }
         pmState.mode = j.custom ? 'edit' : 'clone';
         pmState.key = j.custom ? key : null;
@@ -3104,10 +3269,15 @@
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ profile: j.profile, allow_raw_gcode: false })
         }).then(function(r2){ return r2.json(); }).then(function(vr){
+          if(mySeq !== pmParseSeq) return;
           applyServerResult(vr);
           enterReviewStage();
         });
-      }).catch(function(err){ alert('Could not load printer: ' + err); closeModal(); });
+      }).catch(function(err){
+        if(mySeq !== pmParseSeq) return;
+        alert('Could not load printer: ' + (err instanceof TypeError ? 'the server could not be reached.' : err));
+        closeModal();
+      });
     }
     if(editBtn) editBtn.addEventListener('click', function(){ openEditForKey(design.printer); });
     // Fetched rather than navigated to: a location change cannot carry the
@@ -3116,7 +3286,9 @@
     // (and out of the browser history) as a side benefit.
     if(exportBtn) exportBtn.addEventListener('click', function(){
       var key = design.printer;
-      apiFetch('/api/printer/export?key=' + encodeURIComponent(key)).then(function(r){
+      ensureStoredPrinters().then(function(){
+        return apiFetch('/api/printer/export?key=' + encodeURIComponent(key));
+      }).then(function(r){
         if(!r.ok) return r.json().then(function(j){ throw new Error(j.error || ('HTTP ' + r.status)); });
         return r.blob();
       }).then(function(blob){
@@ -3145,10 +3317,12 @@
           setTimeout(function(){ if(deleteConfirming) resetDeleteConfirm(); }, 3000);
           return;
         }
-        var key = design.printer;
+        var key = pmState.key;          // the printer in this dialog
         resetDeleteConfirm();
-        apiFetch('/api/printer/delete', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: key })
+        ensureStoredPrinters().then(function(){
+          return apiFetch('/api/printer/delete', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: key })
+          });
         }).then(function(r){ return r.json(); }).then(function(j){
           if(!j.ok){ alert('Delete failed: ' + (j.error || 'unknown error')); return; }
           // Drop the durable copy too, or the next page load would replay it
@@ -3332,7 +3506,9 @@
         if(meshModeIsSolid(design.mesh_base_mode)){
           design.mesh_base_mode = 'texture';
           if(textureRadio) textureRadio.checked = true;
+          histSuppress = true;               // the page settling in is not an edit to undo
           persistDesign();
+          histSuppress = false;
           if(typeof refreshShapeRows === 'function') refreshShapeRows();
         }
       }
@@ -3368,9 +3544,9 @@
 
   function positionFilCombo() {
     if (!filComboOpenState) return;
-    var btnRect = filComboBtn.getBoundingClientRect();
-    var spaceBelow = window.innerHeight - btnRect.bottom - 8;
-    var spaceAbove = btnRect.top - 8;
+    var room = comboRoom(filComboBtn);
+    var spaceBelow = room.below;
+    var spaceAbove = room.above;
     var openUp = spaceAbove > spaceBelow;
     var avail = Math.max(60, openUp ? spaceAbove : spaceBelow);
     filComboList.style.maxHeight = Math.min(320, avail) + 'px';
@@ -3452,6 +3628,9 @@
           closeFilCombo();
           filComboBtn.focus();
           break;
+        case 'Tab':
+          closeFilCombo();
+          break;
       }
     });
   }
@@ -3488,6 +3667,7 @@
   famSel.addEventListener('change', syncFilamentBarLabel);
 
   // ---- Filament Edit modal ------------------------------------------------
+  var syncFilamentOverrides = null;   // the dialog's fields, from the design
   (function(){
     var fModal = document.getElementById('filament-modal');
     var fOpenBtn = document.getElementById('filament-edit-btn');
@@ -3580,9 +3760,23 @@
         updateOverrideUI();
         if (saveStatus) { saveStatus.style.display = 'none'; saveStatus.textContent = ''; }
       });
-      row.el.addEventListener('change', function () { if (typeof endHistRun === 'function') endHistRun(); });
+      // On leaving the field it shows what is in force: the limited value, or
+      // the filament's own when it was emptied. The two temperatures do this in
+      // bindOptionalTemp(), whose handler runs later and must see it empty.
+      row.el.addEventListener('change', function () {
+        endHistRun();
+        if (row.el !== nozzleEl && row.el !== bedEl) syncFilamentOverrides();
+      });
     }
     OVERRIDE_FIELDS.forEach(watchOverride);
+    syncFilamentOverrides = function () {
+      var defs = getFilamentDefaults(famSel.value);
+      OVERRIDE_FIELDS.forEach(function(row){
+        row.overridden = (design[row.field] !== null);
+        if (row.el) row.el.value = row.overridden ? design[row.field] : defs[row.defKey];
+      });
+      updateOverrideUI();
+    };
 
     // Reset buttons restore the filament (or, for retract speed/Z-hop, the
     // shared) default.
@@ -3625,6 +3819,9 @@
         // all-symbol name and isn't a valid material identifier either.
         var slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
         var key = 'custom_' + (slug || 'filament');
+        // Another name can give the same key: that filament must not be replaced.
+        var saved = loadCustomFilaments(), stem = key;
+        for (var n = 2; saved.some(function (c) { return c.key === key && c.label !== name; }); n++) key = stem + '_' + n;
         var defs = getFilamentDefaults(famSel.value);
         // The server only knows built-in materials -- record which one this
         // custom is derived from so buildGenerateBody() can send THAT as
@@ -3686,9 +3883,11 @@
         design.filament = 'pla';
         syncFilamentTitle();
         syncFilamentBarLabel();
-        persistDesign();
         applyFilamentDefaults('pla', false);
+        persistDesign();                 // after the overrides are gone
+        if (customName) customName.value = getFilamentDefaults('pla').label + '-custom';
         resetDelConfirm();
+        if (fDoneBtn) fDoneBtn.focus();  // Delete itself is hidden now
       });
     }
 
@@ -3732,10 +3931,7 @@
       if (typeof resetDelConfirm === 'function') resetDelConfirm();
       // Sync every override input to current design state or filament defaults.
       var defs = getFilamentDefaults(famSel.value);
-      OVERRIDE_FIELDS.forEach(function(row){
-        row.overridden = (design[row.field] !== null);
-        if (row.el) row.el.value = row.overridden ? design[row.field] : defs[row.defKey];
-      });
+      syncFilamentOverrides();
       if (customName) {
         if (String(famSel.value).indexOf('custom_') === 0) {
           customName.value = defs.label;
@@ -3743,7 +3939,6 @@
           customName.value = defs.label + '-custom';
         }
       }
-      updateOverrideUI();
       if (saveStatus) { saveStatus.style.display = 'none'; }
       fModal.style.display = 'flex';
       if (fCloseBtn) fCloseBtn.focus();
@@ -3801,14 +3996,16 @@
     var ctx = cv.getContext('2d');
     var W = cv.width, H = cv.height;
     var PADL = 4, PADR = 4, PADT = 8, PADB = 12;
-    var defaultTs = [0, 0.2, 0.4, 0.6, 0.8, 1.0];
+    var defaultTs = defaults.length === 2 ? [0, 1] : [0, 0.2, 0.4, 0.6, 0.8, 1.0];
     var pts = defaultsToPts(defaults, defaultTs);
     var dragging = -1;
+    var held = false, grabX = 0, grabY = 0;      // from the pointer to the middle of the point it holds
     var hoverIdx = -1;
     // Last point actually interacted with (drag or hover), kept as an object
     // reference rather than an index -- indices shift on add/remove/sort, but
     // the point object itself stays valid until it is removed.
     var lastTouchedPt = null;
+    var added = [];                // points the + button made, newest last
     var readoutEl = readoutElId ? document.getElementById(readoutElId) : null;
     var readoutMmEl = readoutEl ? readoutEl.querySelector('.cv-readout-mm') : null;
     var readoutSubEl = readoutEl ? readoutEl.querySelector('.cv-readout-sub') : null;
@@ -3982,6 +4179,10 @@
       for(var k=0;k<pts.length;k++){
         ctx.beginPath(); ctx.arc(px(pts[k].t), py(pts[k].v), 3.2, 0, Math.PI*2);
         ctx.fillStyle = accent; ctx.fill();
+        if(pts[k] === lastTouchedPt){          // the point +/-, arrows and Delete act on
+          ctx.beginPath(); ctx.arc(px(pts[k].t), py(pts[k].v), 5.5, 0, Math.PI*2);
+          ctx.strokeStyle = css('--ink') || '#e6edf3'; ctx.lineWidth = 1.2; ctx.stroke();
+        }
       }
 
       // labels (ASCII)
@@ -4011,7 +4212,9 @@
       var activeIdx = dragging >= 0 ? dragging : hoverIdx;
       if(activeIdx >= 0 && pts[activeIdx]){
         var dp = pts[activeIdx];
-        lastTouchedPt = dp;
+        // Only a press selects. Hovering used to as well, so crossing the curve
+        // on the way to the - button changed which point it would remove.
+        if(dragging >= 0) lastTouchedPt = dp;
         var label = readoutFmt ? readoutFmt(dp).mm
                                 : ('t=' + dp.t.toFixed(2) + ' v=' + dp.v.toFixed(2));
         ctx.font = '10px sans-serif';
@@ -4033,8 +4236,9 @@
       // design.height changes (see the d-radius/d-height hooks below) is
       // enough to bring it current -- no separate "refresh" path needed.
       if(readoutMmEl && readoutSubEl){
-        if(lastTouchedPt && readoutFmt){
-          var info = readoutFmt(lastTouchedPt);
+        var shownPt = pts[activeIdx] || lastTouchedPt;
+        if(shownPt && readoutFmt){
+          var info = readoutFmt(shownPt);
           readoutMmEl.textContent = info.mm;
           readoutSubEl.textContent = info.sub ? ('  ' + info.sub) : '';
         } else {
@@ -4042,6 +4246,23 @@
           readoutSubEl.textContent = 'hover or drag a point';
         }
       }
+      if(touched) touched();     // the +/- bar can never lag behind the picture
+    }
+
+    // The point "-" takes away: the selected one, or its inner neighbour when an
+    // end is selected (ends are fixed), or with none selected the one the curve
+    // would miss least. -1 when only the two ends are left.
+    function removeTarget(){
+      if(pts.length <= 2) return -1;
+      var i = pts.indexOf(lastTouchedPt);
+      if(i >= 0) return Math.min(pts.length-2, Math.max(1, i));
+      var best = 1, least = Infinity;
+      for(var k = 1; k < pts.length-1; k++){
+        var a = pts[k-1], b = pts[k+1], span = Math.max(b.t - a.t, 1e-9);
+        var off = Math.abs(pts[k].v - (a.v + (b.v - a.v) * (pts[k].t - a.t) / span)) * span;
+        if(off < least - 1e-12){ least = off; best = k; }
+      }
+      return best;
     }
 
     function nearest(mx, my){
@@ -4059,19 +4280,30 @@
       return [cx*(W/r.width), cy*(H/r.height)];
     }
 
+    // Takes hold of a point. It moves only when the pointer does: a press to
+    // select it for "-" must not change the curve.
+    function grab(p){
+      dragging = nearest(p[0], p[1]);
+      if(dragging < 0) return false;
+      grabX = px(pts[dragging].t) - p[0]; grabY = py(pts[dragging].v) - p[1];
+      held = window.__histHold = true;       // one undo step, even if the hand rests
+      draw();
+      return true;
+    }
+    function letGo(){
+      if(held) held = window.__histHold = false;
+      if(dragging >= 0){ dragging = -1; draw(); }
+    }
+    function heldAt(e){ var p = evtXY(e); return [p[0] + grabX, p[1] + grabY]; }
+    // One finished action is one undo step, however fast the next one follows.
+    function change(){ endHistRun(); draw(); onChange(); endHistRun(); }
+
     cv.addEventListener('mousedown', function(e){
-      var p=evtXY(e); dragging = nearest(p[0], p[1]);
-      if(dragging>=0){
-        pts[dragging].v = toVal(p[1]);
-        if(dragging !== 0 && dragging !== pts.length-1){
-          pts[dragging].t = toT(p[0]);
-        }
-        draw(); onChange();
-      }
+      if(e.button === 0) grab(evtXY(e));     // the right button removes, see contextmenu
     });
     window.addEventListener('mousemove', function(e){
       if(dragging<0) return;
-      var p=evtXY(e);
+      var p=heldAt(e);
       // Shift = fine adjustment: ease 20% toward the cursor per event.
       var fine = e.shiftKey ? 0.2 : 1.0;
       var targetV = toVal(p[1]);
@@ -4089,8 +4321,52 @@
     window.addEventListener('mouseup', function(){
       // Stop dragging and clear the on-canvas label; the persistent readout
       // keeps showing this point (lastTouchedPt) until another is touched.
-      if(dragging >= 0){ dragging=-1; draw(); }
+      letGo();
     });
+
+    // Fingers. Only a touch that lands on a point grabs it; anywhere else the
+    // panel scrolls as usual.
+    cv.addEventListener('touchstart', function(e){
+      if(e.touches.length !== 1) return;
+      if(!grab(evtXY(e))) return;
+      e.preventDefault();          // no scrolling, no made-up mouse events
+    }, { passive: false });
+    cv.addEventListener('touchmove', function(e){
+      if(dragging < 0) return;
+      e.preventDefault();
+      var p = heldAt(e);
+      moveTo(dragging, toT(p[0]), toVal(p[1]));
+    }, { passive: false });
+    cv.addEventListener('touchend', letGo);
+    cv.addEventListener('touchcancel', letGo);
+
+    // Moves point i, keeping the ends pinned and the order unchanged.
+    function moveTo(i, t, v){
+      pts[i].v = Math.min(hi, Math.max(lo, v));
+      if(i !== 0 && i !== pts.length-1)
+        pts[i].t = Math.min(pts[i+1].t - 1e-3, Math.max(pts[i-1].t + 1e-3, t));
+      draw(); onChange();
+    }
+    var touched = function(){};    // told when another point is selected
+
+    // Keyboard: arrows choose a point and change its height.
+    cv.addEventListener('keydown', function(e){
+      if(e.ctrlKey || e.metaKey || e.altKey) return;
+      var i = Math.max(0, pts.indexOf(lastTouchedPt)), used = true;
+      var step = (hi - lo > 2 ? 0.1 : 0.05) * (e.shiftKey ? 0.2 : 1);
+      hoverIdx = -1;               // the mouse may still rest on another point
+      if(e.key === 'ArrowRight' || e.key === 'ArrowLeft'){
+        if(lastTouchedPt) i = Math.min(pts.length-1, Math.max(0, i + (e.key === 'ArrowRight' ? 1 : -1)));
+        lastTouchedPt = pts[i]; draw();
+      } else if(e.key === 'ArrowUp' || e.key === 'ArrowDown'){
+        lastTouchedPt = pts[i];
+        moveTo(i, pts[i].t, Math.round((pts[i].v + (e.key === 'ArrowUp' ? step : -step)) * 1000) / 1000);
+      } else if(e.key === 'Delete' || e.key === 'Backspace') api.removePoint();
+      else if(e.key === '+' || e.key === 'Insert') api.addPoint();
+      else used = false;
+      if(used){ e.preventDefault(); e.stopPropagation(); touched(); }
+    });
+    cv.addEventListener('mouseup', function(){ touched(); });
 
     // Hover (no button held): cheap on a canvas this small, and it is what
     // lets the mm readout appear before the user commits to a drag.
@@ -4113,10 +4389,15 @@
       // Don't insert exactly on top of an existing point.
       var hit = nearest(p[0], p[1]);
       if(hit >= 0) return;
-      pts.push({t:t, v:v});
-      sortPts();
+      // Between its neighbours: right at the edge it would become the new end.
+      var g = 1;
+      while(g < pts.length-1 && pts[g].t <= t) g++;
+      if(pts[g].t - pts[g-1].t < 3e-3) return;
+      t = Math.min(pts[g].t - 1e-3, Math.max(pts[g-1].t + 1e-3, t));
+      lastTouchedPt = {t:t, v:v};
+      pts.splice(g, 0, lastTouchedPt);
       hoverIdx = -1;   // point positions shifted; stale index would mislabel
-      draw(); onChange();
+      change();
     });
 
     // Right-click: remove nearest point (never the endpoints, min 2 points).
@@ -4128,13 +4409,47 @@
       if(idx <= 0 || idx >= pts.length-1) return; // can't remove endpoints
       if(pts[idx] === lastTouchedPt) lastTouchedPt = null;
       pts.splice(idx, 1);
-      hoverIdx = -1;
-      draw(); onChange();
+      hoverIdx = dragging = -1;
+      change();
     });
 
     var onChange = function(){};
 
-    return {
+    var api = {
+      // For the + / - buttons, the keyboard and touch (see ux_controls.js).
+      canvas: cv,
+      onSelect: function(fn){ touched = fn; },
+      selected: function(){
+        var i = pts.indexOf(lastTouchedPt);
+        return i < 0 ? null : { index: i, count: pts.length, max: MAX_PTS, t: pts[i].t, v: pts[i].v,
+          text: readoutFmt ? readoutFmt(pts[i]) : null };
+      },
+      count: function(){ return pts.length; },
+      canRemove: function(){ return pts.length > 2; },
+      canAdd: function(){ return pts.length < MAX_PTS; },
+      // A new point half way across the widest gap, on the line that is there.
+      addPoint: function(){
+        if(pts.length >= MAX_PTS) return;
+        var g = 0;
+        for(var i = 1; i < pts.length-1; i++) if(pts[i+1].t - pts[i].t > pts[g+1].t - pts[g].t + 1e-9) g = i;
+        lastTouchedPt = { t: (pts[g].t + pts[g+1].t)/2, v: (pts[g].v + pts[g+1].v)/2 };
+        pts.splice(g+1, 0, lastTouchedPt);
+        added.push(lastTouchedPt);
+        hoverIdx = dragging = -1; change();
+      },
+      removePoint: function(){
+        var i = removeTarget();
+        if(i < 0) return;
+        var gone = pts.splice(i, 1)[0];
+        // Taking back the newest added point leads to the one added before it:
+        // as many - as + give the old curve again.
+        var last = added.pop() === gone ? added[added.length-1] : null;
+        if(!last) added = [];
+        // Stay on a point that can go next, so pressing - again keeps working.
+        lastTouchedPt = pts.indexOf(last) > 0 ? last
+          : pts.length > 2 ? pts[Math.min(i, pts.length-2)] : null;
+        hoverIdx = dragging = -1; change();
+      },
       draw: draw,
       profile: function(){
         sortPts();
@@ -4152,8 +4467,8 @@
         for(var i = 0; i < pts.length; i++){
           pts[i].v = Math.min(hi, Math.max(lo, pts[i].v));
         }
-        hoverIdx = -1; lastTouchedPt = null;
-        draw(); onChange();
+        hoverIdx = dragging = -1; lastTouchedPt = null;
+        change();
       },
       setChangeHandler: function(fn){ onChange = fn; },
       setProfile: function(prof){
@@ -4163,7 +4478,7 @@
         pts[0].t = 0;
         pts[pts.length-1].t = 1.0;
         // The old point objects are gone; drop any reference to them.
-        hoverIdx = -1; lastTouchedPt = null;
+        hoverIdx = dragging = -1; lastTouchedPt = null;
         draw();
       },
       // Changes the editor's HARD ceiling (e.g. a new printer's z_amp_max)
@@ -4251,6 +4566,7 @@
         };
       }
     };
+    return api;
   }
 
   // ---- per-editor mm readouts ---------------------------------------------
@@ -4307,7 +4623,7 @@
                              PROBE_LIMIT, 'amp limit 0.95', ampReadout, 'amp-readout', true);
   var silEditor = makeEditor('sil-curve', RAD_LO, RAD_HI, [1,1,1,1,1,1],
                              1.0, '1.0', silReadout, 'sil-readout');
-  var widthEditor = makeEditor('width-curve', 0.6, 1.8, [1,1,1,1,1,1],
+  var widthEditor = makeEditor('width-curve', 0.6, 1.8, [1,1],     // as DEFAULT_DESIGN
                                1.0, '1.0', widthReadout, 'width-readout');
   // Test-only: see makeEditor()'s ceilings() and viewer/dev_smoke.html's
   // amp-editor two-ceiling assertions.
@@ -4320,6 +4636,7 @@
   // Curve editors report per mousemove while a point is dragged, so each gets
   // its own coalescing key: one drag of one curve = one undo entry, closed by
   // the document-level pointerup ender (these canvases have no commit event).
+  window.__curveEditors = { amp: ampEditor, sil: silEditor, width: widthEditor };
   ampEditor.setChangeHandler(function(){ design.amp_profile = ampEditor.profile(); persistDesign('curve:amp'); updateSlope(); schedulePreview(); });
   silEditor.setChangeHandler(function(){ design.radius_profile = silEditor.profile(); persistDesign('curve:sil'); updateSlope(); schedulePreview(); refreshShapeCage(); });
   widthEditor.setChangeHandler(function(){ design.width_profile = widthEditor.profile(); persistDesign('curve:width'); schedulePreview(); });
@@ -4390,6 +4707,9 @@
   function refreshShapeCage(){
     if(!design.sil3d || !window.showShapeCage) return;
     if(window.__silDragActive) return;
+    // An undo in the G-code viewer can bring Freeform back; its handles belong
+    // to the draft, which is not on screen there.
+    if(!document.getElementById('mode-design').classList.contains('active')) return;
     ensureCage();
     var cage = design.cage;
     var rows = cage.length, cols = cage[0].length;
@@ -4726,7 +5046,12 @@
     el.value = design[field];
     function applyValue(commit){
       var raw = parseFloat(el.value);
-      if(Number.isNaN(raw)) return;
+      if(Number.isNaN(raw)){
+        // Left empty: the setting kept its value, so the box shows it again.
+        el.classList.remove('out-of-range');
+        if(commit){ el.value = design[field]; endHistRun(); }
+        return;
+      }
       var v = raw;
       var lo = parseFloat(el.min), hi = parseFloat(el.max);
       if(isFinite(lo)) v = Math.max(lo, v);
@@ -5090,11 +5415,18 @@
     if(!el) return;
     el.value = design.mesh_base_avoid_crossing_detour || '';
     el.addEventListener('input', function(){
-      design.mesh_base_avoid_crossing_detour = el.value.trim();
+      // Millimetres or a percentage, 0 to 1000 as on the server; anything else
+      // would have Generate refused, so it is not taken over.
+      var m = /^(\d+(?:\.\d+)?|\.\d+)\s*(%?)$/.exec(el.value.trim());
+      if(!m && el.value.trim() !== '') return;
+      design.mesh_base_avoid_crossing_detour = m ? Math.min(1000, +m[1]) + m[2] : '';
       persistDesign('text:d-meshbase-avoidcross-detour');
       schedulePreview();
     });
-    el.addEventListener('change', endHistRun);
+    el.addEventListener('change', function(){
+      endHistRun();
+      el.value = design.mesh_base_avoid_crossing_detour || '';   // the value in use
+    });
   })();
   // The detour row does nothing while the checkbox is off -- same dimming
   // treatment (not hiding) as syncPlanarSupportRows() above, so a saved
@@ -5423,6 +5755,14 @@
   })();
 
   bindLoopNumber('d-loop-per-turn', 'loop_per_turn', true);
+  // Spacing 0 hands over to Loops per turn, which every style leaves at 0. With
+  // both at 0 the server makes no loops at all: a plain wall, and no base.
+  // Capture, so that it is part of the same edit.
+  document.getElementById('d-loop-spacing').addEventListener('input', function(e){
+    var per = document.getElementById('d-loop-per-turn');
+    if(parseFloat(e.target.value) <= 0 && !(design.loop_per_turn >= 1))
+      per.value = design.loop_per_turn = parseFloat(per.min);
+  }, true);
   bindLoopNumber('d-loop-spacing', 'loop_spacing_mm');
   bindLoopNumber('d-loop-stride', 'loop_turn_stride', true);
   bindLoopSelect('d-loop-align', 'loop_align');
@@ -5453,6 +5793,7 @@
   bindLoopNumber('d-loop-fadein', 'loop_fade_in');
   bindLoopNumber('d-loop-fadeout', 'loop_fade_out');
   refreshLoopJitterRow();
+  refreshLoopDwellRow();
 
   // Overhang flow slider.
   (function(){
@@ -5598,7 +5939,7 @@
         design.wipe_distance = isNaN(v) ? 0 : Math.max(0, Math.min(v, 20));
         persistDesign('num:d-wipe-distance');
       });
-      distEl.addEventListener('change', endHistRun);
+      distEl.addEventListener('change', function(){ endHistRun(); distEl.value = design.wipe_distance; });
     }
     var beforeSlider = document.getElementById('d-wipe-before');
     var beforeRead = document.getElementById('wipe-before-read');
@@ -5625,7 +5966,7 @@
       design.fan_off_layers = Number.isNaN(v) ? 0 : Math.max(0, Math.min(v, 50));
       persistDesign('num:d-fan-off-layers');
     });
-    el.addEventListener('change', endHistRun);
+    el.addEventListener('change', function(){ endHistRun(); el.value = design.fan_off_layers; });
   })();
 
   // ---- Point Edit Modifiers: popup panel + live-preview wiring -------------
@@ -5728,13 +6069,17 @@
           inp.addEventListener('input', function(){
             var v = parseFloat(inp.value);
             design.point_ffd_grid[ri][ci] = Number.isNaN(v) ? 0 : Math.max(-4, Math.min(4, v));
+            previewArmed = true;
             // Per-cell key: editing one FFD cell is one undo entry, and moving
             // to a different cell starts a new one.
             persistDesign('ffd:' + ri + ',' + ci);
             schedulePreview();
             updatePointEditActiveDot();
           });
-          inp.addEventListener('change', endHistRun);
+          inp.addEventListener('change', function(){
+            endHistRun();
+            inp.value = design.point_ffd_grid[ri][ci];   // the value in use
+          });
           container.appendChild(inp);
         })(i, j);
       }
@@ -5829,13 +6174,19 @@
       el.addEventListener('input', function(){
         var v = parseFloat(el.value);
         if(Number.isNaN(v)) return;
-        design[field] = v;
+        // The box's own limits, which are serve.py's: past them the server
+        // stops, so the design and the draft stop there too.
+        v = Math.max(+el.min, Math.min(+el.max, v));
+        design[field] = el.step === '1' ? Math.round(v) : v;
         previewArmed = true;
         persistDesign('num:' + id);
         schedulePreview();
         updatePointEditActiveDot();
       });
-      el.addEventListener('change', endHistRun);
+      el.addEventListener('change', function(){
+        endHistRun();
+        if(design[field] != null) el.value = design[field];   // the value in use
+      });
     }
     function bindPESelect(id, field){
       var el = document.getElementById(id);
@@ -5846,6 +6197,7 @@
         previewArmed = true;
         persistDesign();
         schedulePreview();
+        updatePointEditActiveDot();
       });
     }
 
@@ -5882,8 +6234,10 @@
         for(var j = 0; j < design.point_ffd_grid[i].length; j++) design.point_ffd_grid[i][j] = 0;
       }
       buildFFDGridUI();
+      previewArmed = true;
       persistDesign();
       schedulePreview();
+      updatePointEditActiveDot();
     });
 
     var resetAllBtn = document.getElementById('pe-reset-all');
@@ -5929,6 +6283,7 @@
   // path. Mirrors preview_math.js's zoneWeight()/zoneTwistIntegral() for
   // the live client-side draft preview.
   var ZONE_MAX_CLIENT = 8;   // mirrors serve.py's ZONE_MAX; server is the real ceiling
+  var ZONE_BLEND_MAX = 0.25; // of the height; serve.py's own limit
   var ZONE_PATTERNS = ['vwave', 'hwave', 'ripple', 'diamond', 'bubbles', 'pleats', 'hammered'];
   // --zone-c1..c5, mirrored from style.css's :root block (keep the two in
   // step -- see that block's comment for why this palette tops out at 5 and
@@ -6165,6 +6520,19 @@
     if(toInp && document.activeElement !== toInp) toInp.value = zoneMmFromT(z.t_hi).toFixed(2);
   }
 
+  function syncZoneRowInputs(idx){
+    var row = document.querySelector('.zo-row[data-zone-row-idx="' + idx + '"]');
+    var z = (design.zone_overrides || [])[idx];
+    if(!row || !z) return;
+    [['zo-from', +zoneMmFromT(z.t_lo).toFixed(2)], ['zo-to', +zoneMmFromT(z.t_hi).toFixed(2)],
+     ['zo-blend', +zoneMmFromT(z.blend != null ? z.blend : 0.02).toFixed(2)],
+     ['zo-depth', z.pattern_amp], ['zo-ptwist', z.pattern_twist], ['zo-twist', z.xy_twist]
+    ].forEach(function(p){
+      var inp = row.querySelector('[data-help-id="' + p[0] + '"] input');
+      if(inp) inp.value = p[1] == null ? '' : p[1];
+    });
+  }
+
   // Rebuilds #zo-rows + #zo-axis from `design.zone_overrides` -- called on
   // load/undo/redo/preset-apply (mirrors applyPointEditUIFromDesign()'s job)
   // and after any add/remove. Full rebuild each time, same convention as
@@ -6177,6 +6545,11 @@
     var zones = design.zone_overrides || [];
     rowsHost.innerHTML = '';
     if(emptyHint) emptyHint.style.display = zones.length ? 'none' : '';
+    var addBtn = document.getElementById('zo-add-zone');
+    if(addBtn){
+      addBtn.disabled = zones.length >= ZONE_MAX_CLIENT;
+      addBtn.title = addBtn.disabled ? ZONE_MAX_CLIENT + ' zones is the most' : '';
+    }
 
     zones.forEach(function(z, i){
       var row = document.createElement('div');
@@ -6237,7 +6610,9 @@
         if(placeholder) inp.placeholder = placeholder;
         inp.value = (value == null || value === '') ? '' : value;
         inp.addEventListener('input', function(){ onChange(inp); });
-        inp.addEventListener('change', endHistRun);
+        // On commit every box of the row shows the value in use: a typed number
+        // may have been limited, and an emptied box may have kept the old one.
+        inp.addEventListener('change', function(){ endHistRun(); syncZoneRowInputs(i); });
         f.appendChild(inp);
         return f;
       }
@@ -6265,10 +6640,10 @@
           refreshZoneRings();
         }));
       row.appendChild(numField('Blend (mm)', 'zo-blend', 'mm',
-        +zoneMmFromT(z.blend != null ? z.blend : 0.02).toFixed(2), 0.5, 0, design.height / 2, null, function(inp){
+        +zoneMmFromT(z.blend != null ? z.blend : 0.02).toFixed(2), 0.5, 0, design.height * ZONE_BLEND_MAX, null, function(inp){
           var mm = parseFloat(inp.value);
           if(Number.isNaN(mm) || mm < 0) return;
-          z.blend = zoneTFromMm(mm);
+          z.blend = Math.min(zoneTFromMm(mm), ZONE_BLEND_MAX);
           previewArmed = true;
           persistDesign('zone:' + i + ':blend');
           schedulePreview();
@@ -6427,10 +6802,12 @@
   // fraction `t`, for viewer.js's right-click handler -- kept here rather
   // than in viewer.js because only this closure holds `design` and
   // effectiveBaseSpec(), which previewWallOffset() needs.
-  window.__zoneTFromWorldY = function(worldY){
+  // `free`: past the ends too, for a drag. The point under the pointer lies on a
+  // plane through the ring, not on the wall, so it may well be below the bed.
+  window.__zoneTFromWorldY = function(worldY, free){
     var off = window.previewWallOffset ? window.previewWallOffset(design, effectiveBaseSpec()) : { wallOff: 0 };
     var t = (worldY - off.wallOff) / Math.max(design.height || 60, 1e-6);
-    return Math.max(0, Math.min(1, t));
+    return free ? t : Math.max(0, Math.min(1, t));
   };
   // The on-model mm labels' single source of the number they print -- kept
   // here for the same reason __zoneTFromWorldY is (only this closure holds
@@ -6490,6 +6867,7 @@
     var z = zones[idx];
     if(!z) return;
     var minSpan = minZoneSpan();
+    var spanBefore = z.t_hi - z.t_lo;
     if(slideBand){
       var span = Math.max(z.t_hi - z.t_lo, minSpan);
       var half = span / 2;
@@ -6501,7 +6879,15 @@
     } else {
       z.t_hi = Math.min(1, Math.max(t, z.t_lo + minSpan));
     }
-    z.blend = Math.min(z.blend != null ? z.blend : 0.02, (z.t_hi - z.t_lo) / 2);
+    // A thin band has no room for its blend. Within one drag the blend it
+    // started with is remembered, so dragging back (or Escape) returns it.
+    if(!zoneEdgeDragLive()) zoneDragFrom = null;
+    else if(!zoneDragFrom || zoneDragFrom.zone !== z){
+      zoneDragFrom = { zone: z, span: spanBefore, blend: z.blend != null ? z.blend : 0.02 };
+    }
+    var span0 = zoneDragFrom ? zoneDragFrom.span : spanBefore;
+    var blend0 = zoneDragFrom ? zoneDragFrom.blend : (z.blend != null ? z.blend : 0.02);
+    z.blend = z.t_hi - z.t_lo >= span0 - 1e-12 ? blend0 : Math.min(blend0, (z.t_hi - z.t_lo) / 2);
     previewArmed = true;
     // A drag streams this function at pointer-event rate (60-120Hz). The
     // EDIT (above) must stay live every move -- that's what makes the ring/
@@ -6561,8 +6947,10 @@
   // drag sets zoneAxisDragging below.
   var zoneEdgePersistPending = null;   // coalesce key of a persist not yet flushed, or null
   var zoneAxisDragging = false;
+  var zoneDragFrom = null;             // {zone, span, blend} as the live drag found them
   function zoneEdgeDragLive(){ return zoneAxisDragging || !!window.__zoneRingDragActive; }
   function flushZoneEdgePersist(){
+    zoneDragFrom = null;
     if(!zoneEdgePersistPending) return;
     var key = zoneEdgePersistPending;
     zoneEdgePersistPending = null;   // null first: re-entrancy safe, and a
@@ -6801,7 +7189,7 @@
       }
       syncOverrideMark();
       persistDesign('num:' + id);
-      if(commit) endHistRun();
+      if(commit){ endHistRun(); if(syncFilamentOverrides) syncFilamentOverrides(); }
     }
     el.addEventListener('input', function(){ applyTemp(false); });
     el.addEventListener('change', function(){ applyTemp(true); });
@@ -6996,6 +7384,10 @@
     var meshBaseActive = meshLoaded && meshModeIsSolid(design.mesh_base_mode);
     var meshModeRow = document.getElementById('row-mesh-mode');
     if(meshModeRow) meshModeRow.style.display = meshLoaded ? '' : 'none';
+    // "Print as base" prints base and wall at the shape panel's Layer height
+    // (see buildGenerateBody), so this one is only offered where it is read.
+    var meshLh = document.getElementById('mesh-lh');
+    if(meshLh) meshLh.closest('.drow').style.display = meshIsTexture ? '' : 'none';
     var meshModeHint = document.getElementById('mesh-mode-hint');
     if(meshModeHint) meshModeHint.style.display = meshLoaded ? '' : 'none';
     // Right-hand Planar base bar (#planar-panel, index.html): all of its
@@ -7044,6 +7436,7 @@
     // input handler, or switching TO circle after already setting a zone's
     // twist would leave the note stale (missing) until the field is touched.
     if(typeof updateZoneTwistCautions === 'function') updateZoneTwistCautions();
+    uxSync();
   }
   document.getElementById('d-shape').addEventListener('change', refreshShapeRows);
 
@@ -7097,6 +7490,12 @@
     var loopRows = document.getElementById('loop-rows');
     if(waveRows) waveRows.style.display = (val && val !== 'loops') ? 'block' : 'none';
     if(loopRows) loopRows.style.display = (val === 'loops') ? 'block' : 'none';
+    // the same two groups' rows under More settings
+    var waveMore = document.getElementById('pattern-rows-more');
+    var loopMore = document.getElementById('loop-rows-more');
+    if(waveMore) waveMore.style.display = waveRows ? waveRows.style.display : 'none';
+    if(loopMore) loopMore.style.display = loopRows ? loopRows.style.display : 'none';
+    uxSync();
   }
   document.getElementById('d-pattern').addEventListener('change', function(){
     refreshPatternRows();
@@ -7122,7 +7521,7 @@
     // conditional block -> the <select> id that controls its visibility
     var BLOCK_CTRL = {
       'star-rows': 'd-shape', 'pattern-rows': 'd-pattern',
-      'loop-rows': 'd-pattern'
+      'loop-rows': 'd-pattern', 'pattern-rows-more': 'd-pattern', 'loop-rows-more': 'd-pattern'
     };
     var STEP_LABEL = { model:'Model', texture:'Texture', print:'Print', generate:'Generate' };
 
@@ -7176,7 +7575,9 @@
         }
         // Section resolved for the planar bar only: the left sidebar's rows
         // keep the crumb they have always had (see crumbFor).
+        // data-tech: the technical words for a plainly named control
         index.push({ row: row, lc: label.toLowerCase(), label: label, mode: mode, step: step,
+                     tech: span.getAttribute('data-tech') || '',
                      section: panelLabel ? sectionOf(row) : null,
                      panel: panelLabel, ctrl: ctrl, scrollEl: scrollEl });
       });
@@ -7215,10 +7616,18 @@
 
     function search(q){
       q = q.trim().toLowerCase();
-      if(!q){ resultsEl.classList.remove('open'); return; }
+      if(!q){                        // nothing asked, so Enter must not pick an old match
+        matches = []; activeIdx = -1;
+        resultsEl.classList.remove('open');
+        input.setAttribute('aria-expanded', 'false');
+        return;
+      }
       var out = [];
       for(var i=0;i<index.length && out.length<12;i++) if(index[i].lc.indexOf(q)>=0) out.push(index[i]);
       out.sort(function(a,b){ return (a.lc.indexOf(q)===0?0:1) - (b.lc.indexOf(q)===0?0:1); });
+      // then controls known by that name to an expert, after the exact labels
+      for(i=0;i<index.length && out.length<12;i++)
+        if(index[i].lc.indexOf(q)<0 && index[i].tech.toLowerCase().indexOf(q)>=0) out.push(index[i]);
       matches = out; activeIdx = out.length ? 0 : -1;
       resultsEl.innerHTML = '';
       out.forEach(function(m,i){
@@ -7228,6 +7637,7 @@
         it.id = 'psi-' + i;
         it.setAttribute('aria-selected', i === 0 ? 'true' : 'false');
         var crumb = crumbFor(m);
+        if(m.lc.indexOf(q) < 0) it.title = 'Also called: ' + m.tech;
         it.innerHTML = '<span>'+esc(m.label)+'</span><span class="psi-crumb">'+crumb+'</span>';
         it.addEventListener('mousedown', function(e){ e.preventDefault(); choose(m); });
         it.addEventListener('mouseenter', function(){ setActive(i); });
@@ -7268,6 +7678,7 @@
       // A search hit inside a collapsed section would otherwise scroll to a
       // display:none row and flash nothing. Expand first, synchronously, so the
       // measurement below sees the real geometry.
+      if(window.UX && window.UX.beforeReveal) window.UX.beforeReveal(m.row);
       expandSectionsContaining(m.row);
       if(m.ctrl) expandSectionsContaining(m.ctrl);
       requestAnimationFrame(function(){
@@ -7319,6 +7730,7 @@
       else if(window.setAppMode) window.setAppMode('design');
       var stepPanel = el.closest('.step-panel');
       if(stepPanel) activateStep(stepPanel.id.replace('step-', ''));
+      if(window.UX && window.UX.beforeReveal) window.UX.beforeReveal(el);
       expandSectionsContaining(el);
       var scrollEl = el.closest('.panel-scroll') || scroll;
       requestAnimationFrame(function(){
@@ -7601,17 +8013,57 @@
     // to its default, so it gives the same object whatever was loaded before.
     // Machine, material, adhesion and STL settings stay as the user set them.
     var PRESET_OWNS = /^(star_|spine_|ovality$|pattern_|loop_|zone_overrides$|point_|hybrid_base_height$|radius_profile_smooth$|width_profile$|sil3d$|sil_mode$)/;
-    function applyPreset(p){
-      if(!p) return;
+    // Writes a preset into `target`. The gallery pictures (ux_start.js) use this
+    // on a copy, so a picture is always the design that a click would load.
+    function mergePreset(target, p){
       for(var d in DEFAULT_DESIGN){
-        if(PRESET_OWNS.test(d)) design[d] = JSON.parse(JSON.stringify(DEFAULT_DESIGN[d]));
+        if(PRESET_OWNS.test(d)) target[d] = JSON.parse(JSON.stringify(DEFAULT_DESIGN[d]));
       }
-      for(var k in p){ if(k !== 'name' && design.hasOwnProperty(k)) design[k] = JSON.parse(JSON.stringify(p[k])); }
-      design.cage = null;
+      for(var k in p){ if(k !== 'name' && target.hasOwnProperty(k)) target[k] = JSON.parse(JSON.stringify(p[k])); }
+      target.cage = null;
+      return target;
+    }
+    // `source` says where the click came from: menu, plate, gallery or welcome.
+    function applyPreset(p, source){
+      if(!p) return;
+      var before = JSON.stringify(design);
+      mergePreset(design, p);
       previewArmed = true;
       histLabelOnce = 'preset: ' + p.name;
       applyDesignToUI();
+      window.dispatchEvent(new CustomEvent('ux:design-applied', { detail: {
+        source: source || 'menu', name: p.name, changed: JSON.stringify(design) !== before
+      } }));
     }
+
+    // What ux_start.js (welcome, gallery, session picture) needs from here.
+    window.__uxStartHooks = {
+      presetNames: PRESETS.map(function(p){ return p.name; }),
+      // Copies: a caller can never change the live design through these.
+      presetDesign: function(i){ return mergePreset(JSON.parse(JSON.stringify(design)), PRESETS[i]); },
+      currentDesign: function(){ return JSON.parse(JSON.stringify(design)); },
+      currentBaseSpec: effectiveBaseSpec,
+      applyPreset: function(i, source){ applyPreset(PRESETS[i], source); },
+      // Draw the design that is loaded. Waits for the printer's limits: a draft
+      // drawn before they arrive could show another machine's.
+      showDraft: function(){
+        previewArmed = true;
+        if(PRINTER_META[design.printer] && !document.getElementById('mode-viewer').classList.contains('active')) schedulePreview();
+      },
+      printers: function(){
+        return printerComboOptions.map(function(o){
+          var g = o.el;
+          while(g && !g.classList.contains('mb-combo-group')) g = g.previousElementSibling;
+          return { key: o.key, name: o.name, group: g ? g.textContent : '' };
+        });
+      },
+      printer: function(){
+        var m = PRINTER_META[design.printer];
+        return m ? { key: design.printer, name: m.name, bed: m.bed, z_max: m.z_max,
+                     amp: PRINTER_ZCAP[design.printer], custom: !!m.custom } : null;
+      },
+      selectPrinter: selectPrinter
+    };
 
     var sel = document.getElementById('preset-select');
     PRESETS.forEach(function(p, i){
@@ -7621,7 +8073,7 @@
     });
     sel.addEventListener('change', function(){
       if(sel.value === '') return;
-      applyPreset(PRESETS[parseInt(sel.value)]);
+      applyPreset(PRESETS[parseInt(sel.value)], 'menu');
       sel.value = '';   // back to the placeholder: the bar is a launcher, not a state display
     });
 
@@ -7645,7 +8097,7 @@
         btn.appendChild(label);
         
         btn.addEventListener('click', function(){
-          applyPreset(p);
+          applyPreset(p, 'plate');
           ctxMenu.style.display = 'none';
         });
         ctxItems.appendChild(btn);
@@ -7661,13 +8113,15 @@
         const margin = 8;
         if(x + mw + margin > window.innerWidth) x = window.innerWidth - mw - margin;
         ctxMenu.style.left = Math.max(margin, Math.round(x)) + 'px';
-        ctxMenu.style.top = Math.max(margin, Math.round(y)) + 'px';
         ctxMenu.style.display = 'block';
+        ctxMenu.style.top = Math.max(margin,
+          Math.min(Math.round(y), window.innerHeight - ctxMenu.offsetHeight - margin)) + 'px';
       };
     }
   })();
 
   function applyDesignToUI(){
+    uxSync();
     if(printerComboBtn && design.printer){
       setPrinterComboValue(design.printer);
       if(PRINTER_BEDS[design.printer] && typeof window.setPreviewBedSize === 'function'){
@@ -7687,6 +8141,7 @@
     syncFilamentTitle();
     syncFilamentBarLabel();
     syncFirstLayerRange();
+    clampOptionalNumbers();      // a preset brings its own layer height
     document.getElementById('d-shape').value = design.shape;
     document.getElementById('d-radius').value = design.radius;
     document.getElementById('d-height').value = design.height;
@@ -7852,6 +8307,7 @@
     // own comment forbids. Cheap and idempotent when the printer did not
     // change, which is the common case.
     applyPrinterCaps();
+    if(syncFilamentOverrides) syncFilamentOverrides();
     design.amp_profile = ampEditor.profile();
     ampEditor.draw(); silEditor.draw(); widthEditor.draw();
     if(typeof applyPointEditUIFromDesign === 'function') applyPointEditUIFromDesign();
@@ -7905,6 +8361,7 @@
     a.href = url;
     a.download = 'trident_design_' + design.shape + '_' + design.height + 'mm.trident';
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    if(window.UX && window.UX.toast) window.UX.toast('Saving your design as ' + a.download, { kind: 'save' });
     setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
   });
 
@@ -8002,7 +8459,7 @@
         } else {
           histLabelOnce = 'imported ' + fname + ' (no edit history in file)';
         }
-        var prevPrinter = design.printer;
+        var prevPrinter = design.printer, shownBefore = JSON.stringify(design);
         for(var k in cleaned.values){ if(design.hasOwnProperty(k)) design[k] = cleaned.values[k]; }
         // See SELECT_BACKED_FIELDS' own comment near the top of this file --
         // a loaded .trident/.json file is exactly as untrusted as a resumed
@@ -8043,6 +8500,15 @@
         if(cleaned.reset.length) notes.push(resetNotice('this file', cleaned.reset));
         showDesignNotice(notes.join(' '));
         applyDesignToUI();
+        // A problem with the file stays in its notice; this only says it is open.
+        // Its Undo takes back the opening, never something done before or after.
+        var opened = JSON.stringify(design);
+        if(window.UX && window.UX.toast) window.UX.toast('Opened ' + fname, opened === shownBefore ? {} : {
+          action: 'Undo', onAction: function(){
+            if(JSON.stringify(design) === opened) doUndo();
+            else window.UX.toast('You have changed the design since. Use Undo in the top bar to go back step by step.');
+          }
+        });
         if(isEnv && loaded.history && loaded.history.length && typeof openHistoryModal === 'function'){
           openHistoryModal();
         }
@@ -8186,6 +8652,16 @@
     });
   }
 
+  // The mesh on the bed with the two numbers of its own panel.
+  function storeMesh(){
+    if(!meshState.mesh_id || !meshState.arrayBuffer) return;
+    meshStorePut({
+      mesh_id: meshState.mesh_id, filename: meshState.filename, bytes: meshState.arrayBuffer,
+      'mesh-scale': clampedMeshInputValue('mesh-scale', 1.0),
+      'mesh-lh': clampedMeshInputValue('mesh-lh', 0.3)
+    });
+  }
+
   function meshStoreGet(){
     return meshDbOpen().then(function(db){
       if(!db) return null;
@@ -8267,6 +8743,9 @@
   function resetMeshUsageToDefault(){
     if(typeof DEFAULT_DESIGN === 'undefined' || !DEFAULT_DESIGN.mesh_base_mode) return;
     design.mesh_base_mode = DEFAULT_DESIGN.mesh_base_mode;
+    // Without OrcaSlicer the probe has switched "Print as base" off for good.
+    var planar = document.getElementById('mesh-mode-planar');
+    if(planar && planar.disabled) design.mesh_base_mode = 'texture';
     var usageRadios = document.querySelectorAll('input[name="mesh-usage"]');
     usageRadios.forEach(function(rr){ rr.checked = rr.value === design.mesh_base_mode; });
   }
@@ -8282,6 +8761,11 @@
         if(meshEpoch !== startEpoch) return null;
         if(!up) return null;
         adoptMesh(up);
+        // At the size it had: the file alone would come back at scale 1.
+        ['mesh-scale', 'mesh-lh'].forEach(function(id){
+          var el = document.getElementById(id), was = rec[id];
+          if(el && typeof was === 'number' && was >= +el.min && was <= +el.max) el.value = was;
+        });
         // Same calls uploadSTL() makes on success, in the same order --
         // including the usage reset, so a session already stuck in texture
         // mode recovers on its next load instead of restoring the mesh
@@ -8381,7 +8865,7 @@
         // does not strand the design that references them -- see the
         // meshStore* helpers above. Fire-and-forget: a storage failure must
         // not fail an upload that already succeeded.
-        meshStorePut({ mesh_id: data.mesh_id, filename: file.name, bytes: arrayBuffer });
+        storeMesh();
         // A NEWLY PICKED file starts in the default mode (Planar base), not
         // whatever the last model happened to be set to. mesh_base_mode is
         // part of the persisted design, so once it had ever been switched to
@@ -8547,7 +9031,8 @@
     if(!el) return;
     function applyValue(commit){
       var raw = parseFloat(el.value);
-      if(isNaN(raw)) return;
+      if(isNaN(raw) && !commit) return;
+      if(isNaN(raw)) raw = parseFloat(el.defaultValue);   // emptied: what is sent then
       var lo = parseFloat(el.min), hi = parseFloat(el.max);
       var v = raw;
       if(isFinite(lo)) v = Math.max(lo, v);
@@ -8555,9 +9040,10 @@
       el.classList.toggle('out-of-range', Math.abs(raw - v) > 1e-9);
       if(commit){ el.value = v; el.classList.remove('out-of-range'); }
       if(onChange) onChange();
+      updateStaleBadge();              // not a design field, so persistDesign() is not called
     }
     el.addEventListener('input', function(){ applyValue(false); });
-    el.addEventListener('change', function(){ applyValue(true); });
+    el.addEventListener('change', function(){ applyValue(true); storeMesh(); });
   }
 
   // ---- draw the imported STL on the bed (Design tab draft preview) --------
@@ -8639,6 +9125,10 @@
     // Clearing the mesh means clearing it everywhere -- otherwise the next
     // reload would helpfully restore the very thing the user just removed.
     if(alsoStored !== false) meshStoreClear();
+    ['mesh-scale', 'mesh-lh'].forEach(function(id){       // the next model starts at its own size
+      var el = document.getElementById(id);
+      if(el) el.value = el.defaultValue;
+    });
     if(typeof window.clearMeshBasePreview === 'function') window.clearMeshBasePreview();
     var drop = document.getElementById('stl-drop');
     if (drop) drop.style.display = '';
@@ -8653,6 +9143,7 @@
     // base/brim/skirt) - re-evaluate those rows.
     refreshShapeRows();
     updateStaleBadge();
+    schedulePreview();                 // the wall comes down to the bed again
   }
   // Exposed for viewer/dev_smoke.html, which asserts a "Start new design"
   // really does empty the plate.
@@ -9113,6 +9604,11 @@
   // failure CLAUDE.md's safety-first stance exists to prevent.
   function applyGenerateResult(j, clickRev){
     lastGcode = j.gcode; lastName = j.filename;
+    if(uxc) uxc.result(j, {
+      bed: PRINTER_BEDS[generatingPrinter],
+      printer: (PRINTER_META[generatingPrinter] || {}).name || null,
+      filament: generatingFilament
+    });
     // Pressing Generate is a design action, so arm the draft preview. Without
     // this, a user who generated a restored design without touching a single
     // control had never armed it, and switching back to Design left them on a
@@ -9126,7 +9622,9 @@
     if(window.loadGcode){
       window.loadGcode(j.filename, j.gcode, {
         stay: !shouldSwitchToViewer(j),
-        bed: PRINTER_BEDS[generatingPrinter]
+        bed: PRINTER_BEDS[generatingPrinter],
+        generated: true,
+        estTime: j.stats && j.stats.est_time_s
       });
     } else {
       // No 3D view (viewer.js stopped at WebGL): the file must still be reachable.
@@ -9141,7 +9639,11 @@
     // panel switch, which makes the whole severity treatment decorative.
     // Warnings and notes keep today's flow untouched.
     if(window.setAppMode && shouldSwitchToViewer(j)) window.setAppMode('viewer');
-    else if(!shouldSwitchToViewer(j) && typeof activateStep === 'function') activateStep('generate');
+    else if(!shouldSwitchToViewer(j) && typeof activateStep === 'function'){
+      // "Generate again" can be pressed in the viewer: go back to the warning.
+      if(window.setAppMode) window.setAppMode('design');
+      activateStep('generate');
+    }
     generatedKey = clickRev;          // the click-time design, not the live one -- see above
     updateStaleBadge();
     reportEl.textContent = j.report || '';
@@ -9223,8 +9725,10 @@
     return parts.join(', ');
   }
 
-  function renderIssueRows(j){
-    var host = document.getElementById('gen-issues');
+  // `into`: the result card shows the same rows in the viewer panel.
+  window.__renderIssueRows = renderIssueRows;
+  function renderIssueRows(j, into){
+    var host = into || document.getElementById('gen-issues');
     if(!host) return;
     // removeChild rather than innerHTML='': nothing here is ever parsed as
     // markup, so there is no path from a server string to the HTML parser at
@@ -9282,33 +9786,34 @@
   function runLegacyGenerate(body, clickRev, isRetry){
     statusEl.className = '';
     statusEl.textContent = 'Generating (no progress available)...';
+    window.__stopGenerate = null;     // /api/generate cannot be stopped
     apiFetch('/api/generate', {
       method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)
     }).then(function(resp){
       return resp.json().then(function(j){ return {ok:resp.ok, j:j}; });
     }).then(function(res){
+      if(!res.ok && !(isRetry & 2) && isPrinterMissingError((res.j || {}).error, body.printer)){
+        retryAfterPrinterReplay(body, clickRev, isRetry);
+        return;
+      }
       genBtn.disabled = false;
       hideGenProgress();
       if(!res.ok){
         var emsg = res.j && res.j.error ? res.j.error : 'generation failed';
-        if(!isRetry && isMeshMissingError(emsg)){
+        if(!(isRetry & 1) && isMeshMissingError(emsg)){
           retryGenerateAfterMeshReupload(clickRev).then(function(recovered){
-            if(recovered) return;
-            statusEl.className = 'err';
-            statusEl.textContent = emsg;
+            if(!recovered) generateFailed(emsg);
           });
           return;
         }
-        statusEl.className = 'err';
-        statusEl.textContent = emsg;
+        generateFailed(emsg);
         return;
       }
       applyGenerateResult(res.j, clickRev);
     }).catch(function(err){
       genBtn.disabled = false;
       hideGenProgress();
-      statusEl.className = 'err';
-      statusEl.textContent = requestFailedText(err);
+      generateFailed(requestFailedText(err));
     });
   }
 
@@ -9317,6 +9822,28 @@
   // to (it restarted, spun down, or evicted). Matched on the server's own
   // wording from serve.py -- both the 400 from /api/generate* and the 404
   // from /api/mesh_slice say "not found" about a mesh id.
+  // The same for a custom printer: this browser still has its profile.
+  function isPrinterMissingError(msg, key){
+    return String(msg).indexOf("unknown printer '" + key + "'") === 0 &&
+      loadStoredPrinters().some(function(p){ return p && p.key === key; });
+  }
+  // `tried` in the functions below: 1 = the STL was sent again, 2 = the printer.
+  // The button stays off: this is still the same press of Generate.
+  function retryAfterPrinterReplay(body, clickRev, tried){
+    statusEl.className = '';
+    statusEl.textContent = 'Sending your printer profile again...';
+    ensureStoredPrinters().then(function(){ runGenerate(body, clickRev, tried | 2); });
+  }
+  // The file from before is out of reach now (see showError in ux_canvas.js), so
+  // its report and warnings must not stand under this message.
+  function generateFailed(text){
+    statusEl.className = 'err';
+    statusEl.textContent = text;
+    reportEl.textContent = '';
+    reportEl.style.display = 'none';
+    renderIssueRows(null);
+  }
+
   function isMeshMissingError(msg){
     if(!msg) return false;
     msg = String(msg);
@@ -9365,10 +9892,14 @@
   }
 
   var generatingPrinter = null;   // one job at a time: the button is off meanwhile
+  var generatingFilament = null;  // its name as shown at the click
+  var dlShown = 'none';           // the Download button as it was at the click
   function runGenerate(body, clickRev, isRetry){
     generatingPrinter = body.printer;
+    generatingFilament = ((document.getElementById('filament-combo-label') || {}).textContent || '').trim();
     genBtn.disabled = true;
     statusEl.className = ''; statusEl.textContent = 'Starting...';
+    if(!isRetry) dlShown = dlBtn.style.display;
     dlBtn.style.display = 'none';
     hideGenProgress();
 
@@ -9376,8 +9907,23 @@
     var settled = false;      // true once a 'done'/'error' line (or legacy response) has landed
     var lastFrac = 0;
 
+    // Stopping is real: the server notices the closed connection at its next
+    // progress line and drops the job (serve.py _Progress.cancel).
+    var stopper = window.AbortController ? new AbortController() : null;
+    window.__stopGenerate = stopper ? function(){
+      if(settled) return;
+      settled = true;
+      stopper.abort();
+      hideGenProgress();
+      statusEl.className = '';
+      statusEl.textContent = 'Stopped. No new G-code was made.';
+      dlBtn.style.display = dlShown;   // the file from before is still good, if it is the one on show
+      genBtn.disabled = false;
+    } : null;
+
     apiFetch('/api/generate_stream', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body),
+      signal: stopper ? stopper.signal : undefined
     }).then(function(resp){
       if(!resp.ok || !resp.body){
         // Old server without this endpoint (404), or a response.body this
@@ -9402,6 +9948,7 @@
           var frac = (typeof obj.frac === 'number' && isFinite(obj.frac)) ? obj.frac : lastFrac;
           if(frac < lastFrac) frac = lastFrac; // never let the bar go backwards
           lastFrac = frac;
+          if(uxc) uxc.progress(obj.stage, frac);
           showGenProgress(frac, genStageLabel(obj.stage));
         } else if(obj.type === 'done'){
           settled = true;
@@ -9414,18 +9961,20 @@
           // status, so branching on resp.ok anywhere in this path would
           // silently show a stale "generating..." forever.
           settled = true;
+          if(!(isRetry & 2) && isPrinterMissingError(obj.error, body.printer)){
+            retryAfterPrinterReplay(body, clickRev, isRetry);
+            return;
+          }
           genBtn.disabled = false;
           hideGenProgress();
-          if(!isRetry && isMeshMissingError(obj.error)){
+          if(!(isRetry & 1) && isMeshMissingError(obj.error)){
             retryGenerateAfterMeshReupload(clickRev).then(function(recovered){
               if(recovered) return;   // runGenerate() has taken over the status line
-              statusEl.className = 'err';
-              statusEl.textContent = obj.error || 'generation failed';
+              generateFailed(obj.error || 'generation failed');
             });
             return;
           }
-          statusEl.className = 'err';
-          statusEl.textContent = obj.error || 'generation failed';
+          generateFailed(obj.error || 'generation failed');
         }
       }
 
@@ -9439,8 +9988,7 @@
               // do not leave the button/bar stuck busy forever.
               genBtn.disabled = false;
               hideGenProgress();
-              statusEl.className = 'err';
-              statusEl.textContent = 'generation stream ended unexpectedly';
+              generateFailed('generation stream ended unexpectedly');
             }
             return;
           }
@@ -9461,8 +10009,7 @@
         // /api/generate here would double-submit the same generation job.
         genBtn.disabled = false;
         hideGenProgress();
-        statusEl.className = 'err';
-        statusEl.textContent = requestFailedText(err);
+        generateFailed(requestFailedText(err));
         return;
       }
       // Never got a usable stream at all -- fall back so the app still
@@ -9475,8 +10022,7 @@
   function buildRequestOrReport(){
     try { return buildGenerateBody(); }
     catch(err){
-      statusEl.className = 'err';
-      statusEl.textContent = 'Cannot generate: ' + (err && err.message ? err.message : err);
+      generateFailed('Cannot generate: ' + (err && err.message ? err.message : err));
       return null;
     }
   }
@@ -9515,22 +10061,37 @@
       var body = buildRequestOrReport();
       if(!body) return;
       exportStlBtn.disabled = true;
+      // The G-code's name only when that file is of this same design.
+      var stlName = (lastName && generatedKey === designKey() ? lastName
+        : 'trident_design_' + design.shape + '_' + design.height + 'mm.gcode').replace(/\.[^.]*$/, '') + '.stl';
       statusEl.className = ''; statusEl.textContent = 'exporting STL...';
-      apiFetch('/api/export_stl', {
-        method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)
-      }).then(function(resp){
-        if(!resp.ok){
-          return resp.json().then(function(j){
-            throw new Error(j && j.error ? j.error : 'STL export failed');
-          }).catch(function(e){
-            throw (e instanceof Error ? e : new Error('STL export failed'));
-          });
-        }
-        return resp.blob();
+      function send(){
+        return apiFetch('/api/export_stl', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)
+        }).then(function(resp){
+          if(!resp.ok){
+            return resp.json().then(function(j){
+              throw new Error(j && j.error ? j.error : 'STL export failed');
+            }).catch(function(e){
+              throw (e instanceof Error ? e : new Error('STL export failed'));
+            });
+          }
+          return resp.blob();
+        });
+      }
+      ensureStoredPrinters().then(send).catch(function(err){
+        // The server lost the imported mesh: send it again once, like Generate.
+        var epoch = meshEpoch;
+        if(!isMeshMissingError(err && err.message) || !meshState.arrayBuffer) throw err;
+        return reuploadMeshBytes(meshState.arrayBuffer, meshState.filename).then(function(up){
+          if(!up || epoch !== meshEpoch) throw err;
+          adoptMesh(up);
+          if(body.mesh_id) body.mesh_id = up.data.mesh_id;
+          if(body.mesh_base_id) body.mesh_base_id = up.data.mesh_id;
+          return send();
+        });
       }).then(function(blob){
         exportStlBtn.disabled = false;
-        var stlName = (lastName || ('trident_design_' + design.shape + '_' + design.height + 'mm.gcode'))
-          .replace(/\.[^.]*$/, '') + '.stl';
         var url = URL.createObjectURL(blob);
         var a = document.createElement('a');
         a.href = url; a.download = stlName;
@@ -9541,7 +10102,8 @@
       }).catch(function(err){
         exportStlBtn.disabled = false;
         statusEl.className = 'err';
-        statusEl.textContent = 'STL export failed: ' + (err && err.message ? err.message : err);
+        statusEl.textContent = 'STL export failed: ' + (err instanceof TypeError
+          ? 'the server could not be reached.' : (err && err.message ? err.message : err));
       });
     });
   }
@@ -9579,7 +10141,7 @@
       if(shape) bits.push(shape.charAt(0).toUpperCase() + shape.slice(1));
       bits.push((+pick('radius') * 2).toFixed(0) + ' x ' + (+pick('height')).toFixed(0) + ' mm');
       if(+pick('z_waves')) bits.push(pick('z_waves') + ' Z waves');
-      if(+pick('xy_twist')) bits.push(pick('xy_twist') + ' deg twist');
+      if(+pick('xy_twist')) bits.push(pick('xy_twist') + ' turns of twist');
       if(d.pattern) bits.push('texture: ' + d.pattern);
       if(pick('bottom') !== 'open' && +pick('base_layers')) bits.push(pick('base_layers') + ' base layers');
       bits.forEach(function(t){
@@ -9598,7 +10160,13 @@
     // Esc resolves to "continue" -- the choice that changes nothing. A stray
     // keypress must never be the thing that discards a design.
     function onKey(e){
-      if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); continueSession(); }
+      var newBtn = document.getElementById('sr-new'), goBtn = document.getElementById('sr-continue');
+      var onNew = document.activeElement === newBtn;
+      if(e.key === 'Escape' || (e.key === 'Enter' && !onNew)){
+        e.preventDefault(); e.stopPropagation(); continueSession();
+      } else if(e.key === 'Tab'){          // two buttons: Tab swaps between them
+        e.preventDefault(); (onNew ? goBtn : newBtn).focus();
+      }
     }
 
     // Continuing means "the design from last time is the one I want", so draw
